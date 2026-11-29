@@ -1,10 +1,7 @@
 use gtk::gdk::prelude::GdkPixbufExt;
 use gtk::gdk_pixbuf::PixbufLoader;
 use gtk::prelude::*;
-use gtk::Adjustment;
-use gtk::{
-    Application, ApplicationWindow, Box, Button, Image, Orientation, ScrolledWindow, TextView,
-};
+use gtk::{Application, ApplicationWindow, Box, Button, Orientation, ScrolledWindow, TextView};
 use waypin_lib::{
     copy_image_to_clipboard, copy_text_to_clipboard, detect_clipboard_content_type,
     get_image_format_from_types, run_command, ClipboardBackend, ClipboardContentType, Config,
@@ -234,16 +231,12 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_to
     };
     prepare_window(&window, on_top);
 
-    let image = Image::new();
-    image.set_hexpand(true);
-    image.set_vexpand(true);
-
-    let scrolled = ScrolledWindow::new(None::<&Adjustment>, None::<&Adjustment>);
-    // The image is always scaled to fit, so scrollbars would only flicker.
-    scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
-    scrolled.set_min_content_width(1);
-    scrolled.set_min_content_height(1);
-    scrolled.add(&image);
+    // The image is drawn scaled to whatever size the window has. A drawing
+    // area has no size of its own, so the window can grow and shrink freely
+    // (a GtkImage holding the scaled picture kept the window at that size).
+    let area = gtk::DrawingArea::new();
+    area.set_hexpand(true);
+    area.set_vexpand(true);
 
     // The button floats over the image's corner instead of taking a strip of
     // its own, so the window can match the image exactly.
@@ -261,7 +254,7 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_to
     });
 
     let overlay = gtk::Overlay::new();
-    overlay.add(&scrolled);
+    overlay.add(&area);
     overlay.add_overlay(&copy_btn);
     window.add(&overlay);
 
@@ -278,37 +271,44 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_to
     window.set_default_size(default_w.max(100), default_h.max(100));
     window.set_size_request(100, 100);
 
-    let pixbuf = orig_pixbuf.clone();
-    let image_clone = image.clone();
-    let window_clone = window.clone();
-    let last_size = std::cell::Cell::new((0, 0, 0));
-    scrolled.connect_size_allocate(move |_, alloc| {
-        let (w, h) = (alloc.width(), alloc.height());
-        // Render at the window's scale factor (2 on HiDPI and fractional
-        // scaling); a 1× pixbuf would be upscaled and blurry.
-        let scale = window_clone.scale_factor().max(1);
-        if w <= 0 || h <= 0 || last_size.get() == (w, h, scale) {
-            return;
-        }
-        last_size.set((w, h, scale));
-        // Fill the window in logical pixels, then draw that many device pixels.
-        let (new_w, new_h) =
-            waypin_lib::compute_scaled_dimensions(pixbuf.width(), pixbuf.height(), w, h, true);
+    // Scaled copy for the current (width, height, scale factor).
+    type Scaled = ((i32, i32, i32), gtk::cairo::Surface);
+    let cache: std::cell::RefCell<Option<Scaled>> = Default::default();
+    area.connect_draw(move |area, cr| {
+        let (w, h) = (area.allocated_width(), area.allocated_height());
+        // Render at the scale factor (2 on HiDPI and fractional scaling);
+        // a 1× copy would be upscaled and blurry.
+        let scale = area.scale_factor().max(1);
+        let (new_w, new_h) = waypin_lib::compute_scaled_dimensions(
+            orig_pixbuf.width(),
+            orig_pixbuf.height(),
+            w,
+            h,
+            true,
+        );
         if new_w <= 0 || new_h <= 0 {
-            return;
+            return gtk::glib::Propagation::Proceed;
         }
-        let Some(scaled) = pixbuf.scale_simple(
-            new_w * scale,
-            new_h * scale,
-            gtk::gdk_pixbuf::InterpType::Bilinear,
-        ) else {
-            return;
-        };
-        let gdk_window = window_clone.window();
-        match scaled.create_surface(scale, gdk_window.as_ref()) {
-            Some(surface) => image_clone.set_from_surface(Some(&surface)),
-            None => image_clone.set_from_pixbuf(Some(&scaled)),
+        let key = (w, h, scale);
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().map(|(k, _)| *k) != Some(key) {
+            *cache = orig_pixbuf
+                .scale_simple(
+                    new_w * scale,
+                    new_h * scale,
+                    gtk::gdk_pixbuf::InterpType::Bilinear,
+                )
+                .and_then(|scaled| scaled.create_surface(scale, area.window().as_ref()))
+                .map(|surface| (key, surface));
         }
+        if let Some((_, surface)) = cache.as_ref() {
+            let x = f64::from((w - new_w) / 2);
+            let y = f64::from((h - new_h) / 2);
+            if cr.set_source_surface(surface, x, y).is_ok() {
+                let _ = cr.paint();
+            }
+        }
+        gtk::glib::Propagation::Proceed
     });
 
     window.show_all();
