@@ -2,6 +2,7 @@
 name = "waypin"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.89"
 authors = ["Ivan Potiienko <contact@xxanqw.pp.ua>", "komparator147477 <komparator147477@fireflyteam.org>"]
 description = "A clipboard viewer for Wayland/X11 with GTK3"
 license = "GPL-3.0"
