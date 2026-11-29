@@ -24,6 +24,7 @@ pub fn config_dir() -> Option<PathBuf> {
 /// ```ini
 /// [preview]
 /// always-on-top=true
+/// copy-button=true
 ///
 /// [shortcut]
 /// enabled=true
@@ -33,6 +34,8 @@ pub fn config_dir() -> Option<PathBuf> {
 pub struct Config {
     /// Keep preview windows above other windows (default: true — it's a pin).
     pub always_on_top: bool,
+    /// Show the "Copy to Clipboard" button in previews.
+    pub copy_button: bool,
     /// Whether `--background` registers a global shortcut at all.
     pub shortcut_enabled: bool,
     /// Shortcut suggested to the portal and grabbed on X11.
@@ -43,6 +46,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             always_on_top: true,
+            copy_button: true,
             shortcut_enabled: true,
             shortcut_trigger: DEFAULT_TRIGGER.to_string(),
         }
@@ -72,6 +76,12 @@ impl Config {
             "always-on-top",
             file.boolean("preview", "always-on-top")
                 .map(|v| config.always_on_top = v),
+        );
+        check(
+            "preview",
+            "copy-button",
+            file.boolean("preview", "copy-button")
+                .map(|v| config.copy_button = v),
         );
         check(
             "shortcut",
@@ -470,6 +480,7 @@ mod tests {
         let (config, warnings) = Config::parse("").unwrap();
         assert_eq!(config, Config::default());
         assert!(config.always_on_top);
+        assert!(config.copy_button);
         assert!(config.shortcut_enabled);
         assert_eq!(config.shortcut_trigger, DEFAULT_TRIGGER);
         assert!(warnings.is_empty());
@@ -477,9 +488,10 @@ mod tests {
 
     #[test]
     fn config_reads_all_keys() {
-        let text = "[preview]\nalways-on-top=false\n\n[shortcut]\nenabled=false\ntrigger= CTRL+ALT+Print \n";
+        let text = "[preview]\nalways-on-top=false\ncopy-button=false\n\n[shortcut]\nenabled=false\ntrigger= CTRL+ALT+Print \n";
         let (config, warnings) = Config::parse(text).unwrap();
         assert!(!config.always_on_top);
+        assert!(!config.copy_button);
         assert!(!config.shortcut_enabled);
         assert_eq!(config.shortcut_trigger, "CTRL+ALT+Print");
         assert!(warnings.is_empty());
