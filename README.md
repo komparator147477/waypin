@@ -20,9 +20,17 @@ Just launch `waypin` with no arguments — it reads the clipboard once, shows a 
 On Wayland, waypin uses `wl-paste`/`wl-copy` from wl-clipboard. In an X11 session
 (`DISPLAY` set, no `WAYLAND_DISPLAY`) it uses `xclip` instead, so install `xclip` there.
 
-### Hyprland preview windows
+### Preview windows
 
-On Hyprland, previews use ordinary windows even when built with `pin-on-top`.
+Previews are ordinary windows with a title bar, and Esc closes them. A build
+with `pin-on-top` can instead show them as wlr-layer-shell surfaces above all
+windows: set `WAYPIN_LAYER_SHELL=1`. Layer surfaces have no decorations, so
+desktops that manage windows themselves (KDE Plasma, COSMIC, Xfce, ...) can't
+move or close them; use it only on compositors where that's what you want.
+
+#### Hyprland
+
+On Hyprland, previews use ordinary windows even with `WAYPIN_LAYER_SHELL=1`.
 This preserves the title bar, close button, resizing, and compositor window
 controls. Layer-shell surfaces bypass window rules and can collapse to the
 minimum widget size, so they are unsuitable for these interactive previews.
