@@ -4,7 +4,7 @@ pkgver=0.3.0
 pkgrel=1
 pkgdesc="A clipboard viewer for Wayland/X11 with GTK3, written in Rust"
 arch=('x86_64')
-url="https://github.com/xxanqw/waypin"
+url="https://github.com/komparator147477/waypin"
 license=('GPL3')
 depends=('gtk3' 'gdk-pixbuf2' 'wl-clipboard')
 makedepends=('cargo' 'git')
@@ -13,7 +13,7 @@ optdepends=(
   'xclip: for X11 sessions'
   'xdg-desktop-portal: global shortcut on KDE Plasma, GNOME and other portal desktops'
 )
-source=("git+https://github.com/xxanqw/waypin.git#branch=restoring")
+source=("git+https://github.com/komparator147477/waypin.git#branch=restoring")
 sha256sums=('SKIP')
 
 build() {
