@@ -9,8 +9,11 @@
 //! - Subscribe to each request's `Response` *before* making the call.
 //! - Keep the D-Bus connection open: the portal session, and with it the
 //!   shortcut, ends when the connection closes.
-//! - KDE asks the user once to confirm the shortcut (and lets them pick another
-//!   key); `BindShortcuts` blocks until they answer.
+//! - Call `BindShortcuts` in every new session, even when `ListShortcuts`
+//!   already returns the shortcut: on KDE a session that only lists it never
+//!   receives `Activated` (the kglobalaccel component stays inactive).
+//! - KDE asks the user to confirm the shortcut the first time (and lets them
+//!   pick another key); `BindShortcuts` blocks until they answer.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -166,27 +169,22 @@ impl Session {
         let session = ObjectPath::try_from(session_path.clone())
             .map_err(|e| ListenError::Failed(format!("CreateSession: {e}")))?;
 
-        let bound = self.request(context, "ListShortcuts", |token| {
-            (&session, dict([("handle_token", token.to_variant())])).to_variant()
+        let shortcuts = vec![(
+            SHORTCUT_ID,
+            dict([
+                ("description", "Show clipboard preview".to_variant()),
+                ("preferred_trigger", trigger.to_variant()),
+            ]),
+        )];
+        self.request(context, "BindShortcuts", |token| {
+            (
+                &session,
+                shortcuts,
+                "",
+                dict([("handle_token", token.to_variant())]),
+            )
+                .to_variant()
         })?;
-        if !has_toggle(&bound) {
-            let shortcuts = vec![(
-                SHORTCUT_ID,
-                dict([
-                    ("description", "Show clipboard preview".to_variant()),
-                    ("preferred_trigger", trigger.to_variant()),
-                ]),
-            )];
-            self.request(context, "BindShortcuts", |token| {
-                (
-                    &session,
-                    shortcuts,
-                    "",
-                    dict([("handle_token", token.to_variant())]),
-                )
-                    .to_variant()
-            })?;
-        }
         eprintln!("waypin: listening for the portal global shortcut (suggested {trigger})");
 
         let closed = Rc::new(std::cell::Cell::new(false));
@@ -225,13 +223,6 @@ impl Session {
             "the portal closed the shortcut session".into(),
         ))
     }
-}
-
-fn has_toggle(results: &HashMap<String, Variant>) -> bool {
-    results
-        .get("shortcuts")
-        .and_then(|v| v.get::<Vec<(String, HashMap<String, Variant>)>>())
-        .is_some_and(|shortcuts| shortcuts.iter().any(|(id, _)| id == SHORTCUT_ID))
 }
 
 fn vardict() -> HashMap<String, Variant> {
