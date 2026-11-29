@@ -1,17 +1,14 @@
-//! Hyprland global-shortcut listener.
+//! Hyprland's own global-shortcut protocol.
 //!
-//! Registers the `waypin:toggle` global shortcut via the
-//! `hyprland_global_shortcuts_manager_v1` Wayland protocol and calls the
-//! provided callback on every `pressed` event. Designed to run as a
-//! background thread: the caller passes a closure that signals the GLib main
-//! thread to open a new clipboard preview window.
+//! Registers `waypin:toggle` via `hyprland_global_shortcuts_manager_v1`. Used
+//! before the portal on Hyprland because it needs no xdg-desktop-portal-hyprland
+//! (which Hyprland doesn't depend on). The user binds it in `hyprland.lua` with
+//! `hl.dsp.global("waypin:toggle")`; the protocol can't choose a key itself.
 //!
-//! The listener thread owns its own `wayland_client::Connection`, completely
-//! independent from GDK's Wayland connection, and is parked in
-//! `EventQueue::blocking_dispatch()` — zero CPU/wakeups between shortcut
-//! events. See AGENTS.md for the rationale.
+//! Owns its own `wayland_client::Connection`, independent from GDK's, and parks
+//! in `EventQueue::blocking_dispatch()` — no wakeups between shortcut events.
 
-use std::sync::Arc;
+use super::{ListenError, OnPressed};
 use wayland_client::{
     globals::{registry_queue_init, GlobalListContents},
     protocol::wl_registry,
@@ -41,15 +38,14 @@ pub mod protocol {
 use protocol::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1;
 use protocol::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1;
 
-pub const APP_ID: &str = "waypin";
-pub const SHORTCUT_ID: &str = "toggle";
-
-pub const SHORTCUT_DESCRIPTION: &str = "Show clipboard preview";
-pub const SHORTCUT_TRIGGER_DESCRIPTION: &str =
-    "Configure in hyprland.lua: hl.bind(\"SUPER + V\", hl.dsp.global(\"waypin:toggle\"))";
+const APP_ID: &str = "waypin";
+const SHORTCUT_ID: &str = "toggle";
+const SHORTCUT_DESCRIPTION: &str = "Show clipboard preview";
+const SHORTCUT_TRIGGER_DESCRIPTION: &str =
+    "Bind in hyprland.lua: hl.bind(\"<keys>\", hl.dsp.global(\"waypin:toggle\"))";
 
 struct ListenerState {
-    on_pressed: Arc<dyn Fn() + Send + Sync>,
+    on_pressed: OnPressed,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ListenerState {
@@ -94,31 +90,19 @@ impl Dispatch<HyprlandGlobalShortcutV1, ()> for ListenerState {
     }
 }
 
-/// Block the calling thread, listening for the global shortcut.
-///
-/// Returns when the Wayland connection is closed or dispatching fails.
-/// Pass a `Send + Sync` callback invoked on every `pressed` event.
-pub fn run_listener(on_pressed: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
-    let on_pressed = Arc::new(on_pressed);
-
-    let conn = Connection::connect_to_env().map_err(|e| {
-        format!(
-            "could not connect to the Wayland display: {e}. \
-             --background requires a running Wayland session (set WAYLAND_DISPLAY)."
-        )
-    })?;
+/// Block, calling `on_pressed` on every press. `Unavailable` when there is no
+/// Wayland display or the compositor isn't Hyprland.
+pub fn listen(on_pressed: OnPressed) -> Result<(), ListenError> {
+    let conn = Connection::connect_to_env()
+        .map_err(|e| ListenError::Unavailable(format!("no Wayland display ({e})")))?;
 
     let (globals, mut queue) = registry_queue_init::<ListenerState>(&conn)
-        .map_err(|e| format!("Failed to retrieve Wayland global list: {e}"))?;
-
+        .map_err(|e| ListenError::Unavailable(format!("Wayland registry: {e}")))?;
     let qh = queue.handle();
 
-    let manager: HyprlandGlobalShortcutsManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(|e| {
-        format!(
-            "Hyprland global-shortcuts manager is not advertised ({e}). \
-                 --background only works on Hyprland."
-        )
-    })?;
+    let manager: HyprlandGlobalShortcutsManagerV1 = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|_| ListenError::Unavailable("not Hyprland".into()))?;
 
     let _shortcut: HyprlandGlobalShortcutV1 = manager.register_shortcut(
         SHORTCUT_ID.to_string(),
@@ -128,15 +112,12 @@ pub fn run_listener(on_pressed: impl Fn() + Send + Sync + 'static) -> Result<(),
         &qh,
         (),
     );
+    eprintln!("waypin: listening for the Hyprland global shortcut waypin:toggle");
 
     let mut state = ListenerState { on_pressed };
-
     loop {
-        match queue.blocking_dispatch(&mut state) {
-            Ok(_) => {}
-            Err(e) => {
-                return Err(format!("Wayland event dispatch failed: {e}"));
-            }
-        }
+        queue
+            .blocking_dispatch(&mut state)
+            .map_err(|e| ListenError::Failed(format!("Wayland event dispatch failed: {e}")))?;
     }
 }

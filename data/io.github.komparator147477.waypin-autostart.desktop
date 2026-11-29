@@ -1,0 +1,16 @@
+# Installed as /etc/xdg/autostart/io.github.komparator147477.waypin.desktop: the same
+# name as the application entry, so the portal identifies the daemon as
+# io.github.komparator147477.waypin. Starts the global-shortcut daemon at login on
+# desktops that run XDG autostart (KDE Plasma, GNOME, Xfce, Cinnamon, LXQt,
+# uwsm-managed compositors). Disable with [shortcut] enabled=false in
+# ~/.config/waypin/config or in the desktop's autostart settings.
+[Desktop Entry]
+Type=Application
+Name=Waypin
+Comment=Global shortcut for the clipboard preview
+Exec=waypin --background
+Icon=edit-paste
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-phase=2
