@@ -7,56 +7,11 @@ use gtk::{
 };
 use waypin_lib::{
     copy_image_to_clipboard, copy_text_to_clipboard, detect_clipboard_content_type,
-    get_image_format_from_types, run_command, ClipboardBackend, ClipboardContentType,
+    get_image_format_from_types, run_command, ClipboardBackend, ClipboardContentType, Config,
 };
 
 #[cfg(feature = "global-shortcuts")]
 mod shortcut;
-
-/// Promote a preview window to the wlr-layer-shell `top` layer where appropriate.
-/// Hyprland uses ordinary toplevels and compositor window rules instead: layer
-/// surfaces cannot be moved, resized, or closed through its window controls.
-///
-/// Silently no-ops on compositors that don't implement `zwlr_layer_shell_v1`
-/// (GNOME Mutter, Cinnamon Muffin, Cage) and under X11. In those cases the
-/// caller's existing `set_keep_above(true)` already handles the X11/EWMH path,
-/// and on the unsupported Wayland compositors the window just appears as a
-/// normal foreground window — the documented limitation.
-///
-/// Must be called *before* `show_all()` so `init_layer_shell()` runs prior to
-/// the window being realized (gtk-layer-shell requirement).
-#[cfg(feature = "pin-on-top")]
-fn try_promote_to_layer_top(window: &ApplicationWindow, w: i32, h: i32) {
-    use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        return;
-    }
-
-    if !gtk_layer_shell::is_supported() {
-        return;
-    }
-
-    window.init_layer_shell();
-    window.set_layer(Layer::Top);
-    // No edges anchored → the compositor places the surface centered on the
-    // output (per the wlr-layer-shell spec), giving us a floating preview
-    // rather than a stretched panel.
-    window.set_anchor(Edge::Top, false);
-    window.set_anchor(Edge::Bottom, false);
-    window.set_anchor(Edge::Left, false);
-    window.set_anchor(Edge::Right, false);
-    // OnDemand = click-to-focus text entry; no aggressive keyboard grab.
-    window.set_keyboard_mode(KeyboardMode::OnDemand);
-    // Hint the compositor with the desired size; the actual allocation arrives
-    // via the regular `configure` event. We still call GtkWindow's sizing API
-    // so the surface has a sensible default before the first configure.
-    let _ = (w, h);
-}
-
-#[cfg(not(feature = "pin-on-top"))]
-fn try_promote_to_layer_top(_: &ApplicationWindow, _: i32, _: i32) { /* no-op */
-}
 
 #[derive(Clone)]
 enum ClipboardContent {
@@ -127,35 +82,23 @@ fn program_exists(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-fn show_clipboard_content(app: &Application, content: &ClipboardContent) {
+/// Opens a fresh preview window on `app`. Each call builds an independent
+/// `ApplicationWindow`, so the daemon can show several previews at once.
+fn show_clipboard_content(app: &Application, content: &ClipboardContent, on_top: bool) {
     match content {
-        ClipboardContent::Text(text) => {
-            build_text_window(app, text);
-        }
+        ClipboardContent::Text(text) => build_text_window(app, text, on_top),
         ClipboardContent::Image(data, mime_type) => {
-            build_image_window(app, data, mime_type);
+            build_image_window(app, data, mime_type, on_top)
         }
-    };
-}
-
-/// Reads the clipboard and opens a fresh preview window on `app`.
-///
-/// Called by the background shortcut listener. Each call builds an independent
-/// `ApplicationWindow`, so the daemon can show multiple simultaneous previews.
-fn show_clipboard(app: &Application) {
-    if let Some(content) = read_clipboard() {
-        show_clipboard_content(app, &content);
     }
 }
 
-fn build_text_window(app: &Application, text: &str) -> ApplicationWindow {
+fn build_text_window(app: &Application, text: &str, on_top: bool) {
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Text");
     window.set_default_size(400, 300);
     window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-    window.set_keep_above(true);
-    window.set_modal(true);
-    prepare_window(&window);
+    prepare_window(&window, on_top);
 
     let vbox = Box::new(Orientation::Vertical, 10);
     vbox.set_margin_top(16);
@@ -192,19 +135,14 @@ fn build_text_window(app: &Application, text: &str) -> ApplicationWindow {
     vbox.pack_start(&copy_btn, false, false, 0);
 
     window.add(&vbox);
-    try_promote_to_layer_top(&window, 400, 300);
     window.show_all();
     window.present();
-    window
 }
 
 /// `$XDG_CONFIG_HOME/waypin/style.css`: optional user styling for preview
 /// windows, e.g. a translucent background (see README).
 fn user_style_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .map(|config| config.join("waypin/style.css"))
+    waypin_lib::config_dir().map(|dir| dir.join("style.css"))
 }
 
 /// Load the user stylesheet once per process.
@@ -231,9 +169,21 @@ fn load_user_style(screen: &gtk::gdk::Screen) {
 
 /// Tag the window for user styling and give it an RGBA visual, so a
 /// translucent background in style.css works. Without a user style the
-/// theme's opaque background is drawn as usual.
-fn prepare_window(window: &ApplicationWindow) {
+/// theme's opaque background is drawn as usual. Esc closes the preview.
+///
+/// `on_top` asks the window manager to keep the preview above other windows
+/// (EWMH `_NET_WM_STATE_ABOVE`); it only takes effect under X11/XWayland, see
+/// `choose_gdk_backend`.
+fn prepare_window(window: &ApplicationWindow, on_top: bool) {
     window.style_context().add_class("waypin-preview");
+    window.set_keep_above(on_top);
+    window.connect_key_press_event(|window, event| {
+        if event.keyval() == gtk::gdk::keys::constants::Escape {
+            window.close();
+            return gtk::glib::Propagation::Stop;
+        }
+        gtk::glib::Propagation::Proceed
+    });
     let Some(screen) = GtkWindowExt::screen(window) else {
         return;
     };
@@ -263,13 +213,11 @@ fn max_window_size() -> (i32, i32) {
     size.filter(|&(w, h)| w > 0 && h > 0).unwrap_or(FALLBACK)
 }
 
-fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str) {
+fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_top: bool) {
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Image");
     window.set_resizable(true);
     window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-    window.set_keep_above(true);
-    window.set_modal(true);
 
     let loader = PixbufLoader::new();
     if loader.write(img_data).is_err() {
@@ -284,7 +232,7 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str) {
         eprintln!("Failed to decode image data.");
         return;
     };
-    prepare_window(&window);
+    prepare_window(&window, on_top);
 
     let image = Image::new();
     image.set_hexpand(true);
@@ -363,7 +311,6 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str) {
         }
     });
 
-    try_promote_to_layer_top(&window, default_w, default_h);
     window.show_all();
     // Don't start with the floating button focused: its focus ring would sit
     // on top of the image.
@@ -371,31 +318,39 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str) {
     window.present();
 }
 
-/// One-shot mode: stop the application once the last preview window closes.
-fn connect_quit_on_last_window_close(app: &Application) {
-    let app_clone = app.clone();
-    app.connect_shutdown(move |_| {
-        if app_clone.windows().is_empty() {
-            app_clone.quit();
-        }
-    });
+/// Pick the GDK backend before `gtk::init()`. Normally GTK autodetects; with
+/// `always-on-top` in a Wayland session it uses XWayland, because GTK3 can't
+/// keep a native Wayland window on top (tested on KDE Plasma 6.8).
+fn choose_gdk_backend(config: &Config) {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if waypin_lib::use_xwayland_for_on_top(
+        config.always_on_top,
+        set("WAYLAND_DISPLAY"),
+        set("DISPLAY"),
+        set("HYPRLAND_INSTANCE_SIGNATURE"),
+    ) {
+        gtk::gdk::set_allowed_backends("x11");
+    }
+}
+
+fn init_gtk(config: &Config) {
+    choose_gdk_backend(config);
+    gtk::init().expect("Failed to initialize GTK");
+    load_icon();
 }
 
 fn run_one_shot() -> i32 {
     let Some(content) = read_clipboard() else {
         return 1;
     };
+    let config = Config::load();
 
-    gtk::init().expect("Failed to initialize GTK");
-    load_icon();
+    init_gtk(&config);
     let app = Application::new(None, Default::default());
-    connect_quit_on_last_window_close(&app);
-    let app_clone = app.clone();
-    app.connect_activate(move |_| {
-        show_clipboard_content(&app_clone, &content);
+    // `run` fires `activate` once and returns after the last window closes.
+    app.connect_activate(move |app| {
+        show_clipboard_content(app, &content, config.always_on_top);
     });
-    // Apply no-op run: launches the app and immediately fires `activate`, which
-    // builds the initial preview window.
     app.run();
     0
 }
@@ -410,86 +365,133 @@ fn load_icon() {
     }
 }
 
+/// One background daemon per user session. Returns `None` if another holds
+/// the lock; the lock is released when the process exits.
+#[cfg(feature = "global-shortcuts")]
+fn single_instance_lock() -> Option<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join("waypin-background.lock");
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("waypin: {}: {e}", path.display());
+            return None;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("waypin: {}: {e}", path.display());
+            Some(file)
+        }
+    }
+}
+
 #[cfg(feature = "global-shortcuts")]
 fn run_background() -> i32 {
-    use std::cell::Cell;
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
-    use std::thread;
 
     enum BackgroundEvent {
-        ShortcutPressed,
-        ListenerFailed(String),
+        Pressed,
+        NoBackend(String),
+        Failed(String),
     }
 
-    // Channel: listener thread -> GLib main thread.
-    // Uses the deprecated MainContext::channel API deliberately (still supported
-    // in glib 0.18); migration to async-channel + spawn_future_local would
-    // balloon the dependency tree for no functional gain here.
+    let config = Config::load();
+    if !config.shortcut_enabled {
+        eprintln!("waypin: the global shortcut is disabled ([shortcut] enabled=false).");
+        return 0;
+    }
+    let trigger = waypin_lib::Trigger::parse(&config.shortcut_trigger).unwrap_or_else(|e| {
+        eprintln!(
+            "waypin: [shortcut] trigger: {e}; using {}",
+            waypin_lib::DEFAULT_TRIGGER
+        );
+        waypin_lib::Trigger::parse(waypin_lib::DEFAULT_TRIGGER).expect("valid default trigger")
+    });
+    let Some(_lock) = single_instance_lock() else {
+        eprintln!("waypin: the background daemon is already running.");
+        return 0;
+    };
+
+    // Listener thread -> GLib main thread. MainContext::channel is deprecated
+    // but still supported in glib 0.18; async-channel would only add deps.
     #[allow(deprecated)]
     let (sender, receiver) =
         gtk::glib::MainContext::channel::<BackgroundEvent>(gtk::glib::Priority::default());
-
-    // Listener thread owns its Wayland connection; blocking_dispatch parks it
-    // until a shortcut event arrives. send() wakes the GLib main loop once.
-    let sender_clone = Arc::new(Mutex::new(sender));
-    let sender_for_thread = sender_clone.clone();
-    let listener_handle = thread::Builder::new()
-        .name("waypin-wl-listener".into())
-        .stack_size(64 * 1024)
+    std::thread::Builder::new()
+        .name("waypin-shortcut".into())
         .spawn(move || {
-            let sender_pressed = sender_for_thread.clone();
-            let sender_error = sender_for_thread.clone();
-            if let Err(e) = shortcut::run_listener(move || {
-                let _ = sender_pressed
-                    .lock()
-                    .map(|s| s.send(BackgroundEvent::ShortcutPressed));
-            }) {
-                let _ = sender_error
-                    .lock()
-                    .map(|s| s.send(BackgroundEvent::ListenerFailed(e)));
-            }
+            // glib's Sender is Send but not Sync; the backends need Sync.
+            let sender = Arc::new(Mutex::new(sender));
+            let sender_pressed = sender.clone();
+            let on_pressed: shortcut::OnPressed = Arc::new(move || {
+                if let Ok(s) = sender_pressed.lock() {
+                    let _ = s.send(BackgroundEvent::Pressed);
+                }
+            });
+            let event = match shortcut::listen(on_pressed, &trigger) {
+                Ok(()) => return,
+                Err(shortcut::ListenError::Unavailable(r)) => BackgroundEvent::NoBackend(r),
+                Err(shortcut::ListenError::Failed(e)) => BackgroundEvent::Failed(e),
+            };
+            if let Ok(s) = sender.lock() {
+                let _ = s.send(event);
+            };
         })
-        .expect("spawn listener thread");
+        .expect("spawn shortcut listener thread");
 
-    // Hold the handle so the thread's lifetime equals the daemon's.
-    let _handle = listener_handle;
-
-    // Lazy application: created on first shortcut press to keep heap tiny.
-    let app: Rc<RefCell<Option<Application>>> = Rc::new(RefCell::new(None));
-    let app_clone = app.clone();
-    let exit_code = Rc::new(Cell::new(0));
-    let exit_code_for_receiver = exit_code.clone();
-
-    // Run the GLib main loop; the receiver's callback fires on every wake-up.
-    let main_ctx = gtk::glib::MainContext::default();
-    let main_loop = gtk::glib::MainLoop::new(Some(&main_ctx), false);
+    // GTK is initialized on the first press that finds something to show, so
+    // the idle daemon stays small. Closing previews never ends the daemon.
+    let app: Rc<RefCell<Option<Application>>> = Rc::default();
+    let exit_code = Rc::new(std::cell::Cell::new(0));
+    let main_loop = gtk::glib::MainLoop::new(None, false);
     let main_loop_for_receiver = main_loop.clone();
-    let _receiver = receiver.attach(Some(&main_ctx), move |event| {
-        if let BackgroundEvent::ListenerFailed(error) = event {
-            eprintln!("waypin: background shortcut listener failed: {error}");
-            exit_code_for_receiver.set(1);
-            main_loop_for_receiver.quit();
-            return gtk::glib::ControlFlow::Break;
+    let exit_code_for_receiver = exit_code.clone();
+    let _receiver = receiver.attach(None, move |event| {
+        match event {
+            BackgroundEvent::Pressed => {
+                let Some(content) = read_clipboard() else {
+                    return gtk::glib::ControlFlow::Continue;
+                };
+                let mut app_ref = app.borrow_mut();
+                let app = app_ref.get_or_insert_with(|| {
+                    init_gtk(&config);
+                    let app = Application::new(None, Default::default());
+                    // Windows may only be added after `startup`, which
+                    // `register` emits (one-shot mode gets it from `run`).
+                    if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
+                        eprintln!("waypin: GTK application: {e}");
+                    }
+                    app
+                });
+                show_clipboard_content(app, &content, config.always_on_top);
+                return gtk::glib::ControlFlow::Continue;
+            }
+            BackgroundEvent::NoBackend(reasons) => {
+                eprintln!(
+                    "waypin: this session offers no global shortcut ({reasons}).\n\
+                     Bind the command `waypin` to a key in your desktop's or \
+                     window manager's settings instead."
+                );
+            }
+            BackgroundEvent::Failed(error) => {
+                eprintln!("waypin: background shortcut listener failed: {error}");
+                exit_code_for_receiver.set(1);
+            }
         }
-
-        let mut app_ref = app_clone.borrow_mut();
-        if app_ref.is_none() {
-            // Lazy GTK init on first shortcut press.
-            gtk::init().expect("Failed to initialize GTK");
-            load_icon();
-            *app_ref = Some(Application::new(None, Default::default()));
-            // Closing the last preview window does NOT quit the daemon:
-            // the GLib MainLoop keeps spinning and the wayland listener
-            // thread keeps the process alive until the compositor dies
-            // or systemd stops it.
-        }
-        if let Some(app) = app_ref.as_ref() {
-            show_clipboard(app);
-        }
-        drop(app_ref);
-        gtk::glib::ControlFlow::Continue
+        main_loop_for_receiver.quit();
+        gtk::glib::ControlFlow::Break
     });
 
     main_loop.run();
@@ -501,18 +503,15 @@ fn print_usage(prog: &str) {
         "Usage: {prog} [--background]\n\
          \n\
          No arguments: read the clipboard once, show one preview, exit on close.\n\
-         --background:   register the Hyprland global shortcut `waypin:toggle`\n\
-         and stay running, opening a new preview on every shortcut press.\n\
-         \n\
-         (The global-shortcut background mode requires the `global-shortcuts`\n\
-         build feature and a running Hyprland session.)"
+         --background: stay running and open a new preview on every press of\n\
+         the global shortcut (Hyprland, xdg-desktop-portal on KDE/GNOME, or an\n\
+         X11 key grab). Settings: ~/.config/waypin/config (see README)."
     );
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // --background mode bypasses the one-shot path entirely.
     if args.len() == 2 && args[1] == "--background" {
         #[cfg(feature = "global-shortcuts")]
         {
@@ -533,8 +532,5 @@ fn main() {
         std::process::exit(1);
     }
 
-    // No args: legacy one-shot. No longer force GdkBackend=x11; rely on GTK's
-    // autodetect so the daemon and shortcut listener can use native Wayland
-    // while xvfb-only CI environments still fall back to X11 transparently.
     std::process::exit(run_one_shot());
 }
