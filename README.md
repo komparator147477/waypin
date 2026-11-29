@@ -99,7 +99,7 @@ cargo build --release
 ```
 
 Install `target/release/waypin` to your `PATH`, and copy
-`data/io.github.xxanqw.waypin.desktop` to `~/.local/share/applications/`;
+`data/io.github.komparator147477.waypin.desktop` to `~/.local/share/applications/`;
 the shortcut on KDE and GNOME needs it. For the shortcut to start at login,
-copy `data/io.github.xxanqw.waypin-autostart.desktop` to
-`~/.config/autostart/io.github.xxanqw.waypin.desktop`.
+copy `data/io.github.komparator147477.waypin-autostart.desktop` to
+`~/.config/autostart/io.github.komparator147477.waypin.desktop`.

@@ -25,11 +25,11 @@ build() {
 package() {
   cd "$pkgname"
   install -Dm755 "$srcdir/target/release/waypin" "$pkgdir/usr/bin/waypin"
-  install -Dm644 data/io.github.xxanqw.waypin.desktop \
-    "$pkgdir/usr/share/applications/io.github.xxanqw.waypin.desktop"
+  install -Dm644 data/io.github.komparator147477.waypin.desktop \
+    "$pkgdir/usr/share/applications/io.github.komparator147477.waypin.desktop"
   # Same file name as the application entry: the portal needs both to agree.
-  install -Dm644 data/io.github.xxanqw.waypin-autostart.desktop \
-    "$pkgdir/etc/xdg/autostart/io.github.xxanqw.waypin.desktop"
+  install -Dm644 data/io.github.komparator147477.waypin-autostart.desktop \
+    "$pkgdir/etc/xdg/autostart/io.github.komparator147477.waypin.desktop"
   install -Dm644 systemd/waypin.service "$pkgdir/usr/lib/systemd/user/waypin.service"
   install -Dm644 README.md "$pkgdir/usr/share/doc/waypin/README.md"
 }

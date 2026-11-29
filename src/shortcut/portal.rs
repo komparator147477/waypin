@@ -3,7 +3,7 @@
 //!
 //! What makes it work for a non-sandboxed app (tested on KDE Plasma 6.8 and
 //! Hyprland + xdph):
-//! - The app id must name an installed `.desktop` file (`io.github.xxanqw.waypin.desktop`),
+//! - The app id must name an installed `.desktop` file (`io.github.komparator147477.waypin.desktop`),
 //!   or `Registry.Register` fails with "App info not found" and `CreateSession`
 //!   with "An app id is required".
 //! - Subscribe to each request's `Response` *before* making the call.

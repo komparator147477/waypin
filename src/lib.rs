@@ -5,7 +5,7 @@ use gtk::glib;
 
 /// Desktop-entry / portal app id. The `.desktop` file must carry this name:
 /// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.
-pub const APP_ID: &str = "io.github.xxanqw.waypin";
+pub const APP_ID: &str = "io.github.komparator147477.waypin";
 
 /// Default global shortcut (XDG shortcut syntax).
 pub const DEFAULT_TRIGGER: &str = "CTRL+SHIFT+Print";
