@@ -81,21 +81,21 @@ fn program_exists(program: &str) -> bool {
 
 /// Opens a fresh preview window on `app`. Each call builds an independent
 /// `ApplicationWindow`, so the daemon can show several previews at once.
-fn show_clipboard_content(app: &Application, content: &ClipboardContent, on_top: bool) {
+fn show_clipboard_content(app: &Application, content: &ClipboardContent, config: &Config) {
     match content {
-        ClipboardContent::Text(text) => build_text_window(app, text, on_top),
+        ClipboardContent::Text(text) => build_text_window(app, text, config),
         ClipboardContent::Image(data, mime_type) => {
-            build_image_window(app, data, mime_type, on_top)
+            build_image_window(app, data, mime_type, config)
         }
     }
 }
 
-fn build_text_window(app: &Application, text: &str, on_top: bool) {
+fn build_text_window(app: &Application, text: &str, config: &Config) {
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Text");
     window.set_default_size(400, 300);
     window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-    prepare_window(&window, on_top);
+    prepare_window(&window, config.always_on_top);
 
     let vbox = Box::new(Orientation::Vertical, 10);
     vbox.set_margin_top(16);
@@ -114,22 +114,24 @@ fn build_text_window(app: &Application, text: &str, on_top: bool) {
     scrolled.add(&text_view);
     vbox.pack_start(&scrolled, true, true, 0);
 
-    let copy_btn = Button::with_label("Copy to Clipboard");
-    copy_btn.set_margin_top(10);
-    copy_btn.set_halign(gtk::Align::End);
-    let text_view_clone = text_view.clone();
-    copy_btn.connect_clicked(move |_| {
-        if let Some(buffer) = text_view_clone.buffer() {
-            let start = buffer.start_iter();
-            let end = buffer.end_iter();
-            if let Some(text_to_copy) = buffer.text(&start, &end, false) {
-                if let Err(error) = copy_text_to_clipboard(&text_to_copy) {
-                    eprintln!("Failed to copy text to clipboard: {error}");
+    if config.copy_button {
+        let copy_btn = Button::with_label("Copy to Clipboard");
+        copy_btn.set_margin_top(10);
+        copy_btn.set_halign(gtk::Align::End);
+        let text_view_clone = text_view.clone();
+        copy_btn.connect_clicked(move |_| {
+            if let Some(buffer) = text_view_clone.buffer() {
+                let start = buffer.start_iter();
+                let end = buffer.end_iter();
+                if let Some(text_to_copy) = buffer.text(&start, &end, false) {
+                    if let Err(error) = copy_text_to_clipboard(&text_to_copy) {
+                        eprintln!("Failed to copy text to clipboard: {error}");
+                    }
                 }
             }
-        }
-    });
-    vbox.pack_start(&copy_btn, false, false, 0);
+        });
+        vbox.pack_start(&copy_btn, false, false, 0);
+    }
 
     window.add(&vbox);
     window.show_all();
@@ -210,7 +212,7 @@ fn max_window_size() -> (i32, i32) {
     size.filter(|&(w, h)| w > 0 && h > 0).unwrap_or(FALLBACK)
 }
 
-fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_top: bool) {
+fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, config: &Config) {
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Image");
     window.set_resizable(true);
@@ -229,7 +231,7 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_to
         eprintln!("Failed to decode image data.");
         return;
     };
-    prepare_window(&window, on_top);
+    prepare_window(&window, config.always_on_top);
 
     // The image is drawn scaled to whatever size the window has. A drawing
     // area has no size of its own, so the window can grow and shrink freely
@@ -238,24 +240,25 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, on_to
     area.set_hexpand(true);
     area.set_vexpand(true);
 
-    // The button floats over the image's corner instead of taking a strip of
-    // its own, so the window can match the image exactly.
-    let copy_btn = Button::with_label("Copy to Clipboard");
-    copy_btn.set_halign(gtk::Align::End);
-    copy_btn.set_valign(gtk::Align::End);
-    copy_btn.set_margin_bottom(10);
-    copy_btn.set_margin_end(10);
-    let img_data_clone = img_data.to_vec();
-    let mime_type_clone = mime_type.to_string();
-    copy_btn.connect_clicked(move |_| {
-        if let Err(error) = copy_image_to_clipboard(&mime_type_clone, &img_data_clone) {
-            eprintln!("Failed to copy image to clipboard: {error}");
-        }
-    });
-
     let overlay = gtk::Overlay::new();
     overlay.add(&area);
-    overlay.add_overlay(&copy_btn);
+    if config.copy_button {
+        // The button floats over the image's corner instead of taking a strip
+        // of its own, so the window can match the image exactly.
+        let copy_btn = Button::with_label("Copy to Clipboard");
+        copy_btn.set_halign(gtk::Align::End);
+        copy_btn.set_valign(gtk::Align::End);
+        copy_btn.set_margin_bottom(10);
+        copy_btn.set_margin_end(10);
+        let img_data_clone = img_data.to_vec();
+        let mime_type_clone = mime_type.to_string();
+        copy_btn.connect_clicked(move |_| {
+            if let Err(error) = copy_image_to_clipboard(&mime_type_clone, &img_data_clone) {
+                eprintln!("Failed to copy image to clipboard: {error}");
+            }
+        });
+        overlay.add_overlay(&copy_btn);
+    }
     window.add(&overlay);
 
     // Fit the image on screen keeping its aspect ratio; small images are
@@ -349,7 +352,7 @@ fn run_one_shot() -> i32 {
     let app = Application::new(None, Default::default());
     // `run` fires `activate` once and returns after the last window closes.
     app.connect_activate(move |app| {
-        show_clipboard_content(app, &content, config.always_on_top);
+        show_clipboard_content(app, &content, &config);
     });
     app.run();
     0
@@ -475,7 +478,7 @@ fn run_background() -> i32 {
                     }
                     app
                 });
-                show_clipboard_content(app, &content, config.always_on_top);
+                show_clipboard_content(app, &content, &config);
                 return gtk::glib::ControlFlow::Continue;
             }
             BackgroundEvent::NoBackend(reasons) => {

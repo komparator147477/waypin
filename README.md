@@ -63,6 +63,8 @@ your session; it listens for Ctrl+Shift+Print. In an X11 session waypin needs
 [preview]
 # Keep previews above other windows.
 always-on-top=true
+# Show the Copy to Clipboard button.
+copy-button=true
 
 [shortcut]
 # Turn the shortcut off.
