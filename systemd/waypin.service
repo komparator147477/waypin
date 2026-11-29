@@ -1,6 +1,6 @@
 [Unit]
 Description=Waypin clipboard preview (global shortcut daemon)
-Documentation=https://github.com/xxanqw/waypin
+Documentation=https://github.com/komparator147477/waypin
 PartOf=graphical-session.target
 After=graphical-session.target
 
