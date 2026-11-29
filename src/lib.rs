@@ -7,8 +7,8 @@ use gtk::glib;
 /// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.
 pub const APP_ID: &str = "io.github.xxanqw.waypin";
 
-/// Default global shortcut (XDG shortcut syntax). Meta+V belongs to Klipper on KDE.
-pub const DEFAULT_TRIGGER: &str = "LOGO+SHIFT+v";
+/// Default global shortcut (XDG shortcut syntax).
+pub const DEFAULT_TRIGGER: &str = "CTRL+SHIFT+Print";
 
 /// `$XDG_CONFIG_HOME/waypin`, falling back to `~/.config/waypin`.
 pub fn config_dir() -> Option<PathBuf> {
@@ -27,7 +27,7 @@ pub fn config_dir() -> Option<PathBuf> {
 ///
 /// [shortcut]
 /// enabled=true
-/// trigger=LOGO+SHIFT+v
+/// trigger=CTRL+SHIFT+Print
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {

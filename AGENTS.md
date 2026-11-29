@@ -30,6 +30,9 @@ CI runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
 ## Non-obvious facts
 
+- `README.md` and `waypin.install` are for users: what to press and what to set up, nothing about internals, debugging history or env variables. Put developer details here instead. The package installs the README as `/usr/share/doc/waypin/README.md`.
+- Default shortcut: `waypin_lib::DEFAULT_TRIGGER` = `CTRL+SHIFT+Print`; keep README, `waypin.install` and usage text in sync with it. On KDE/GNOME the portal keeps the user's binding once confirmed, so changing the default only affects new installs.
+
 - All files under `tests/` are separate integration-test targets. `tests/clipboard_mock.rs` is **not** a helper imported by `integration_tests.rs` — running `cargo test` will compile and run its internal `mod tests` as a standalone suite.
 - `[profile.test]` sets `opt-level = 1` — debug tests are partially optimized; don't be surprised by slower compile times.
 - The binary **no longer** force-sets `GDK_BACKEND=x11` (was `src/main.rs:203`, removed when the global-shortcut daemon landed). GTK autodetects Wayland/X11. CI's xvfb-only env has no `WAYLAND_DISPLAY` and no `wayland-*` socket in `XDG_RUNTIME_DIR`, so it falls back to X11 cleanly. On a developer Workland machine, `test_empty_clipboard_handling` may fail because `wl-paste` finds the live `wayland-0` socket via `XDG_RUNTIME_DIR` even with `WAYLAND_DISPLAY` unset — run with `XDG_RUNTIME_DIR` pointed at an empty dir to reproduce CI locally.

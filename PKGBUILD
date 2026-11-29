@@ -31,4 +31,5 @@ package() {
   install -Dm644 data/io.github.xxanqw.waypin-autostart.desktop \
     "$pkgdir/etc/xdg/autostart/io.github.xxanqw.waypin.desktop"
   install -Dm644 systemd/waypin.service "$pkgdir/usr/lib/systemd/user/waypin.service"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/waypin/README.md"
 }

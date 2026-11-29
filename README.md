@@ -2,63 +2,37 @@
 
 # 📌 Waypin
 
-**A sleek clipboard viewer for Wayland/X11 with GTK3**
+**Pin your clipboard to the screen — Wayland and X11, GTK3**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Rust](https://img.shields.io/badge/rust-1.70+-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.89+-orange.svg)](https://www.rust-lang.org)
 [![GTK3](https://img.shields.io/badge/GTK-3.0-green.svg)](https://gtk.org)
 [![Wayland](https://img.shields.io/badge/Wayland-supported-purple.svg)](https://wayland.freedesktop.org)
 
-*Instantly preview and manage your clipboard content with a beautiful, responsive interface*
-
 </div>
 
-## Running
+## Usage
 
-`waypin` with no arguments reads the clipboard once, shows a preview window,
-and exits when you close it (Esc closes it too). Binding this command to a key
-works on every desktop and window manager.
+Press **Ctrl+Shift+Print**: the clipboard's text or image opens in a small
+window that stays on top of other windows. Close it with Esc. Each press opens
+another window, so you can pin several things at once. **Copy to Clipboard**
+puts the content back into the clipboard.
 
-On Wayland, waypin uses `wl-paste`/`wl-copy` from wl-clipboard. In an X11 session
-(`DISPLAY` set, no `WAYLAND_DISPLAY`) it uses `xclip` instead, so install `xclip` there.
+You can also just run `waypin`: it shows the current clipboard once.
 
-## Global shortcut
+## Setup
 
-`waypin --background` stays running and opens a new preview on every press of
-a global shortcut (default **Super+Shift+V**; Super+V belongs to Klipper on
-KDE). It picks what the session supports:
+**KDE Plasma, GNOME, Xfce and other desktops:** install and log in again.
+KDE asks once to confirm the shortcut; you can choose another key there.
 
-| Session | How | Setup |
-| --- | --- | --- |
-| KDE Plasma, GNOME, other desktops with xdg-desktop-portal GlobalShortcuts | portal | none: the package autostarts the daemon at login; KDE asks once to confirm the key (you can choose another there) |
-| Hyprland | Hyprland's global-shortcut protocol | bind it in `hyprland.lua` (below) |
-| X11 (any window manager) | key grab on the root window | none with XDG autostart; otherwise start `waypin --background` from your WM's autostart |
-| sway, river, labwc, … | — | these have no global-shortcut API for clients: bind the command `waypin` instead |
-
-Tested on KDE Plasma 6.8 (Wayland) and Hyprland 0.57; the X11 grab on
-XWayland and Xvfb. GNOME (48+ has the portal) is untested — reports welcome.
-
-The portal identifies waypin by its desktop entry
-`io.github.xxanqw.waypin.desktop`; without it installed the portal refuses
-the shortcut. Package installs include it; for a manual install copy
-`data/io.github.xxanqw.waypin.desktop` to `~/.local/share/applications/`.
-
-The daemon is event-driven and only initializes GTK on the first press. Only
-one runs per session; with no shortcut support it prints why and exits with
-status 0. Messages go to stderr (`journalctl --user -u waypin.service -f` for
-the systemd unit).
-
-### Hyprland
+**Hyprland:** add to `~/.config/hypr/hyprland.lua`:
 
 ```lua
-hl.bind("SUPER + SHIFT + V", hl.dsp.global("waypin:toggle"))
+hl.bind("CTRL + SHIFT + Print", hl.dsp.global("waypin:toggle"))
 hl.on("hyprland.start", function () hl.exec_cmd("waypin --background") end)
 ```
 
-Instead of `hl.on`, `systemctl --user enable --now waypin.service` works when
-your session starts `graphical-session.target`.
-
-Previews are ordinary windows. To float, center and pin them, add a rule:
+To keep previews floating and pinned, add a window rule:
 
 ```lua
 hl.window_rule({
@@ -70,46 +44,43 @@ hl.window_rule({
 })
 ```
 
-## Configuration
+**sway, river, labwc and other compositors:** bind the command `waypin` to a
+key in your compositor's config, e.g. for sway:
 
-`~/.config/waypin/config` (`$XDG_CONFIG_HOME/waypin/config`), all keys optional:
+```
+bindsym Ctrl+Shift+Print exec waypin
+```
+
+**X11 window managers (i3, Openbox, …):** start `waypin --background` with
+your session; it listens for Ctrl+Shift+Print. In an X11 session waypin needs
+`xclip`.
+
+## Settings
+
+`~/.config/waypin/config`:
 
 ```ini
 [preview]
-# Keep previews above other windows. Default: true.
+# Keep previews above other windows.
 always-on-top=true
 
 [shortcut]
-# Set to false to keep --background from registering a shortcut.
+# Turn the shortcut off.
 enabled=true
-# XDG shortcut syntax: CTRL, ALT, SHIFT, LOGO + an XKB key name.
-# Suggested to the portal, grabbed as-is on X11. Hyprland uses hyprland.lua.
-trigger=LOGO+SHIFT+v
+# Key combination: CTRL, ALT, SHIFT, LOGO (Super) and a key, e.g. LOGO+v.
+# On KDE and GNOME change it in the system shortcut settings instead.
+trigger=CTRL+SHIFT+Print
 ```
 
-Restart a running daemon after changing it.
+Log in again (or restart `waypin --background`) after changing it.
 
-### Always on top
-
-Previews stay above other windows by default. GTK3 can't keep a native
-Wayland window on top, so in a Wayland session waypin opens its previews
-through XWayland and asks the
-window manager to keep them above (EWMH `_NET_WM_STATE_ABOVE`). This works on
-KDE Plasma (tested) and other compositors whose XWayland window manager honors
-it. On X11 it works directly. On Hyprland previews stay native: use the window
-rule above. Set `always-on-top=false` for ordinary native windows (sharper
-on fractional scaling, where XWayland windows may be scaled up).
+With `always-on-top=false` previews are ordinary windows, which can look
+sharper with fractional display scaling.
 
 ## Look
 
-Image previews open at the image's aspect ratio (fit to the screen, never
-upscaled) with the copy button floating in the corner, and are drawn at the
-display's scale, so screenshots stay sharp on HiDPI and fractional scaling.
-
-Preview windows use the GTK theme's background. To restyle them, for example
-with a translucent background that the compositor can blur, put CSS in
-`~/.config/waypin/style.css` (`$XDG_CONFIG_HOME/waypin/style.css`). Windows
-have the `waypin-preview` class:
+Previews follow your GTK theme. To restyle them, for example with a
+translucent background, create `~/.config/waypin/style.css`:
 
 ```css
 window.waypin-preview { background-color: rgba(18, 22, 36, 0.70); }
@@ -119,8 +90,16 @@ window.waypin-preview textview,
 window.waypin-preview textview text { background-color: transparent; }
 ```
 
-## Arch Linux package
+## Building
 
-The package installs the binary, the desktop entry, an XDG autostart entry for
-the daemon and the `waypin.service` user unit. Pacman prints the per-desktop
-setup after installation and upgrades.
+Needs GTK3 and wl-clipboard (`xclip` for X11 sessions).
+
+```bash
+cargo build --release
+```
+
+Install `target/release/waypin` to your `PATH`, and copy
+`data/io.github.xxanqw.waypin.desktop` to `~/.local/share/applications/`;
+the shortcut on KDE and GNOME needs it. For the shortcut to start at login,
+copy `data/io.github.xxanqw.waypin-autostart.desktop` to
+`~/.config/autostart/io.github.xxanqw.waypin.desktop`.

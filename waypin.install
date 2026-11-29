@@ -1,32 +1,15 @@
-_waypin_notice() {
-  cat <<'EOF2'
-==> Waypin: press Super+Shift+V to preview the clipboard.
-    KDE Plasma, GNOME and other desktops with XDG autostart: log out and back
-    in once. KDE asks once to confirm the shortcut; you can pick another key
-    in that dialog.
-
-    Hyprland: add the binding to ~/.config/hypr/hyprland.lua and start the
-    daemon (or `systemctl --user enable --now waypin.service`):
-        hl.bind("SUPER + SHIFT + V", hl.dsp.global("waypin:toggle"))
-        hl.on("hyprland.start", function () hl.exec_cmd("waypin --background") end)
-
-    sway, river, labwc and other compositors without global shortcuts:
-    bind the command `waypin` to a key in your compositor's config.
-
-    Settings (always-on-top, shortcut): ~/.config/waypin/config, see
-    https://github.com/xxanqw/waypin#configuration
-EOF2
-}
-
 post_install() {
-  _waypin_notice
+  cat <<'EOF2'
+==> Clipboard preview: Ctrl+Shift+Print, available after you log in again.
+    On KDE Plasma, confirm the shortcut when asked.
+    Hyprland: add to hyprland.lua
+        hl.bind("CTRL + SHIFT + Print", hl.dsp.global("waypin:toggle"))
+        hl.on("hyprland.start", function () hl.exec_cmd("waypin --background") end)
+    Other compositors (sway, …): bind the command `waypin` to a key.
+    Settings: /usr/share/doc/waypin/README.md
+EOF2
 }
 
 post_upgrade() {
-  _waypin_notice
-  cat <<'EOF2'
-    Restart a running daemon to use the new version:
-        pkill -f 'waypin --background'; waypin --background & disown
-    or, if you use the systemd unit: systemctl --user restart waypin.service
-EOF2
+  post_install
 }
