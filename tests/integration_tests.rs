@@ -293,12 +293,17 @@ fn press_keys(keysyms: &[u32]) {
 
 /// End to end on a real X server (CI: xvfb): the daemon grabs the configured
 /// key on the root window, a press through XTEST makes it read the clipboard,
-/// and a second daemon refuses to start. Skipped without an X display.
+/// and a second daemon refuses to start. Skipped without an X display and
+/// inside a Wayland session: XWayland only gets key events while one of its
+/// own windows has focus, so the fake press would never arrive.
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn x11_background_daemon_reacts_to_its_shortcut() {
     use std::process::Stdio;
 
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
     let Some(display) = std::env::var_os("DISPLAY").filter(|d| !d.is_empty()) else {
         return;
     };
