@@ -215,6 +215,24 @@ pub fn default_preview_size(
     compute_scaled_dimensions(target.0, target.1, max_w, max_h, false)
 }
 
+/// Whether preview windows should become wlr-layer-shell surfaces.
+///
+/// Layer surfaces have no decorations, so on desktops with their own window
+/// management (KDE Plasma, COSMIC, Xfce, ...) they can't be moved or closed.
+/// Previews are ordinary windows unless `WAYPIN_LAYER_SHELL` is set to `1`,
+/// `true` or `yes`. Hyprland always gets ordinary windows: layer surfaces
+/// bypass its window rules.
+pub fn use_layer_shell(opt_in: Option<&str>, hyprland: bool) -> bool {
+    if hyprland {
+        return false;
+    }
+    opt_in.is_some_and(|value| {
+        ["1", "true", "yes"]
+            .iter()
+            .any(|on| value.trim().eq_ignore_ascii_case(on))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +445,17 @@ mod tests {
         assert_eq!(compute_scaled_dimensions(0, 100, 100, 100, true), (0, 0));
         assert_eq!(compute_scaled_dimensions(100, -1, 100, 100, true), (0, 0));
         assert_eq!(compute_scaled_dimensions(100, 100, 0, 100, true), (0, 0));
+    }
+
+    #[test]
+    fn test_use_layer_shell() {
+        assert!(!use_layer_shell(None, false));
+        assert!(!use_layer_shell(Some(""), false));
+        assert!(!use_layer_shell(Some("0"), false));
+        assert!(!use_layer_shell(Some("no"), false));
+        assert!(use_layer_shell(Some("1"), false));
+        assert!(use_layer_shell(Some("TRUE"), false));
+        assert!(use_layer_shell(Some(" yes "), false));
+        assert!(!use_layer_shell(Some("1"), true));
     }
 }

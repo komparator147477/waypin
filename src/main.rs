@@ -14,8 +14,9 @@ use waypin_lib::{
 mod shortcut;
 
 /// Promote a preview window to the wlr-layer-shell `top` layer where appropriate.
-/// Hyprland uses ordinary toplevels and compositor window rules instead: layer
-/// surfaces cannot be moved, resized, or closed through its window controls.
+/// Only when opted in with `WAYPIN_LAYER_SHELL=1` (see
+/// `waypin_lib::use_layer_shell`): layer surfaces cannot be moved, resized, or
+/// closed through the desktop's window controls.
 ///
 /// Silently no-ops on compositors that don't implement `zwlr_layer_shell_v1`
 /// (GNOME Mutter, Cinnamon Muffin, Cage) and under X11. In those cases the
@@ -29,7 +30,9 @@ mod shortcut;
 fn try_promote_to_layer_top(window: &ApplicationWindow, w: i32, h: i32) {
     use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+    let opt_in = std::env::var("WAYPIN_LAYER_SHELL").ok();
+    let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    if !waypin_lib::use_layer_shell(opt_in.as_deref(), hyprland) {
         return;
     }
 
@@ -231,9 +234,16 @@ fn load_user_style(screen: &gtk::gdk::Screen) {
 
 /// Tag the window for user styling and give it an RGBA visual, so a
 /// translucent background in style.css works. Without a user style the
-/// theme's opaque background is drawn as usual.
+/// theme's opaque background is drawn as usual. Esc closes the preview.
 fn prepare_window(window: &ApplicationWindow) {
     window.style_context().add_class("waypin-preview");
+    window.connect_key_press_event(|window, event| {
+        if event.keyval() == gtk::gdk::keys::constants::Escape {
+            window.close();
+            return gtk::glib::Propagation::Stop;
+        }
+        gtk::glib::Propagation::Proceed
+    });
     let Some(screen) = GtkWindowExt::screen(window) else {
         return;
     };
