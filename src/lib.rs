@@ -23,7 +23,7 @@ pub fn config_dir() -> Option<PathBuf> {
 ///
 /// ```ini
 /// [preview]
-/// always-on-top=false
+/// always-on-top=true
 ///
 /// [shortcut]
 /// enabled=true
@@ -31,7 +31,7 @@ pub fn config_dir() -> Option<PathBuf> {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Keep preview windows above other windows.
+    /// Keep preview windows above other windows (default: true — it's a pin).
     pub always_on_top: bool,
     /// Whether `--background` registers a global shortcut at all.
     pub shortcut_enabled: bool,
@@ -42,7 +42,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            always_on_top: false,
+            always_on_top: true,
             shortcut_enabled: true,
             shortcut_trigger: DEFAULT_TRIGGER.to_string(),
         }
@@ -469,7 +469,7 @@ mod tests {
     fn config_defaults_when_empty() {
         let (config, warnings) = Config::parse("").unwrap();
         assert_eq!(config, Config::default());
-        assert!(!config.always_on_top);
+        assert!(config.always_on_top);
         assert!(config.shortcut_enabled);
         assert_eq!(config.shortcut_trigger, DEFAULT_TRIGGER);
         assert!(warnings.is_empty());
@@ -477,9 +477,9 @@ mod tests {
 
     #[test]
     fn config_reads_all_keys() {
-        let text = "[preview]\nalways-on-top=true\n\n[shortcut]\nenabled=false\ntrigger= CTRL+ALT+Print \n";
+        let text = "[preview]\nalways-on-top=false\n\n[shortcut]\nenabled=false\ntrigger= CTRL+ALT+Print \n";
         let (config, warnings) = Config::parse(text).unwrap();
-        assert!(config.always_on_top);
+        assert!(!config.always_on_top);
         assert!(!config.shortcut_enabled);
         assert_eq!(config.shortcut_trigger, "CTRL+ALT+Print");
         assert!(warnings.is_empty());
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn config_invalid_value_warns_and_keeps_default() {
         let (config, warnings) = Config::parse("[preview]\nalways-on-top=sometimes\n").unwrap();
-        assert!(!config.always_on_top);
+        assert!(config.always_on_top);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("always-on-top"), "{warnings:?}");
     }

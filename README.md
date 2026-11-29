@@ -76,8 +76,8 @@ hl.window_rule({
 
 ```ini
 [preview]
-# Keep previews above other windows. Default: false.
-always-on-top=false
+# Keep previews above other windows. Default: true.
+always-on-top=true
 
 [shortcut]
 # Set to false to keep --background from registering a shortcut.
@@ -91,12 +91,14 @@ Restart a running daemon after changing it.
 
 ### Always on top
 
-GTK3 can't keep a native Wayland window on top, so with `always-on-top=true`
-in a Wayland session waypin opens its previews through XWayland and asks the
+Previews stay above other windows by default. GTK3 can't keep a native
+Wayland window on top, so in a Wayland session waypin opens its previews
+through XWayland and asks the
 window manager to keep them above (EWMH `_NET_WM_STATE_ABOVE`). This works on
 KDE Plasma (tested) and other compositors whose XWayland window manager honors
 it. On X11 it works directly. On Hyprland previews stay native: use the window
-rule above.
+rule above. Set `always-on-top=false` for ordinary native windows (sharper
+on fractional scaling, where XWayland windows may be scaled up).
 
 ## Look
 
