@@ -481,8 +481,7 @@ fn run_background() -> i32 {
             BackgroundEvent::NoBackend(reasons) => {
                 eprintln!(
                     "waypin: this session offers no global shortcut ({reasons}).\n\
-                     Bind the command `waypin` to a key in your desktop's or \
-                     window manager's settings instead."
+                     Bind the command `waypin` to a key in your system settings instead."
                 );
             }
             BackgroundEvent::Failed(error) => {
@@ -502,10 +501,10 @@ fn print_usage(prog: &str) {
     eprintln!(
         "Usage: {prog} [--background]\n\
          \n\
-         No arguments: read the clipboard once, show one preview, exit on close.\n\
-         --background: stay running and open a new preview on every press of\n\
-         the global shortcut (Hyprland, xdg-desktop-portal on KDE/GNOME, or an\n\
-         X11 key grab). Settings: ~/.config/waypin/config (see README)."
+         Without arguments: show the clipboard in a window.\n\
+         --background: stay running and show the clipboard on every press of\n\
+         the shortcut (default Ctrl+Shift+Print).\n\
+         Settings: ~/.config/waypin/config"
     );
 }
 
