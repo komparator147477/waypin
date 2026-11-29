@@ -19,16 +19,8 @@
 yay -S waypin
 ```
 
-**Other distributions:** install Rust 1.89 or newer (e.g. with
-[rustup](https://rustup.rs)), the GTK 3 development files and wl-clipboard
-(plus `xclip` if you use X11):
-
-```bash
-sudo apt install build-essential libgtk-3-dev wl-clipboard   # Debian, Ubuntu
-sudo dnf install gcc make gtk3-devel wl-clipboard            # Fedora
-```
-
-then build and install:
+**Other distributions:** install Rust, the GTK 3 development files and
+wl-clipboard (plus `xclip` if you use X11), then:
 
 ```bash
 git clone https://github.com/komparator147477/waypin
