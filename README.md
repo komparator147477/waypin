@@ -11,6 +11,33 @@
 
 </div>
 
+## Installation
+
+**Arch Linux** (AUR):
+
+```bash
+yay -S waypin
+```
+
+**Other distributions:** install Rust 1.89 or newer (e.g. with
+[rustup](https://rustup.rs)), the GTK 3 development files and wl-clipboard
+(plus `xclip` if you use X11):
+
+```bash
+sudo apt install build-essential libgtk-3-dev wl-clipboard   # Debian, Ubuntu
+sudo dnf install gcc make gtk3-devel wl-clipboard            # Fedora
+```
+
+then build and install:
+
+```bash
+git clone https://github.com/komparator147477/waypin
+cd waypin
+make && sudo make install
+```
+
+Log in again afterwards. `sudo make uninstall` removes it.
+
 ## Usage
 
 Press **Ctrl+Shift+Print**: the clipboard's text or image opens in a small
@@ -89,17 +116,3 @@ window.waypin-preview viewport,
 window.waypin-preview textview,
 window.waypin-preview textview text { background-color: transparent; }
 ```
-
-## Building
-
-Needs GTK3 and wl-clipboard (`xclip` for X11 sessions).
-
-```bash
-cargo build --release
-```
-
-Install `target/release/waypin` to your `PATH`, and copy
-`data/io.github.komparator147477.waypin.desktop` to `~/.local/share/applications/`;
-the shortcut on KDE and GNOME needs it. For the shortcut to start at login,
-copy `data/io.github.komparator147477.waypin-autostart.desktop` to
-`~/.config/autostart/io.github.komparator147477.waypin.desktop`.
