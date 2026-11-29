@@ -38,10 +38,13 @@ another window, so you can pin several things at once. **Copy to Clipboard**
 puts the content back into the clipboard.
 
 You can also run `waypin` to show the current clipboard once. Each clipboard
-command has three seconds to respond. Waypin accepts up to 32 MiB per clipboard
-item and 64 KiB for the list of offered formats. These limits accommodate
-screenshots while keeping a stalled or oversized clipboard from tying up the
-viewer.
+command has three seconds to respond. Waypin accepts up to 32 MiB per image, 1 MiB per text item, and 64 KiB for
+the list of offered formats. Images can have up to 16,777,216 pixels and
+32,767 pixels on either axis. Animated GIFs display their first frame, and
+Copy to Clipboard restores the original GIF. Up to eight previews can be
+open, with a combined 128 MiB budget for retained image data. These limits
+allow typical screenshots up to 5K while bounding memory and keeping large
+text selections from slowing down the editor.
 
 ## Setup
 

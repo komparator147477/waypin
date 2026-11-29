@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use gtk::glib;
 
 pub mod clipboard;
+pub mod image;
 
 /// Desktop-entry / portal app id. The `.desktop` file must carry this name:
 /// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.
@@ -418,7 +419,7 @@ pub fn compute_scaled_dimensions(
     let new_h = (orig_h as f64 * scale).round() as i32;
 
     // Ensure we never return negative or zero sizes for valid inputs
-    (new_w.max(0), new_h.max(0))
+    (new_w.max(1), new_h.max(1))
 }
 
 /// Default size of an image preview window: the image fit inside
@@ -443,6 +444,18 @@ pub fn default_preview_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_aspect_ratios_keep_a_visible_pixel() {
+        assert_eq!(
+            compute_scaled_dimensions(32_767, 1, 100, 100, false),
+            (100, 1)
+        );
+        assert_eq!(
+            compute_scaled_dimensions(1, 32_767, 100, 100, false),
+            (1, 100)
+        );
+    }
 
     #[test]
     fn config_defaults_when_empty() {

@@ -9,6 +9,7 @@ pub use process::CommandError;
 
 pub const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
 pub const MAX_TYPES: usize = 64 * 1024;
+pub const MAX_TEXT: usize = 1024 * 1024;
 
 pub fn read_output(args: &[&str], limit: usize) -> Result<Vec<u8>, CommandError> {
     process::read(args, limit)

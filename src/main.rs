@@ -1,8 +1,9 @@
 use gtk::gdk::prelude::GdkPixbufExt;
-use gtk::gdk_pixbuf::PixbufLoader;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Box, Button, Orientation, ScrolledWindow, TextView};
+use std::{cell::Cell, rc::Rc};
+use waypin_lib::image::{self, Image};
 use waypin_lib::{
     clipboard, detect_clipboard_content_type, get_image_format_from_types, ClipboardBackend,
     ClipboardContentType, Config,
@@ -16,7 +17,7 @@ use worker::ClipboardWorker;
 
 enum ClipboardContent {
     Text(String),
-    Image(glib::Bytes, &'static str),
+    Image(Image, glib::Bytes, &'static str),
 }
 
 /// Reads supported clipboard content without requiring GTK initialization.
@@ -55,17 +56,16 @@ fn read_clipboard() -> Option<ClipboardContent> {
             let mime_type = get_image_format_from_types(&types)
                 .expect("image clipboard content must have a supported MIME type");
             let image_data = read_payload(backend, Some(mime_type))?;
-            if image_data.is_empty() {
-                eprintln!(
-                    "No supported image found in clipboard or {} failed.",
-                    list_types[0]
-                );
-                None
-            } else {
-                Some(ClipboardContent::Image(
+            match image::decode(&image_data, mime_type) {
+                Ok(image) => Some(ClipboardContent::Image(
+                    image,
                     glib::Bytes::from_owned(image_data),
                     mime_type,
-                ))
+                )),
+                Err(error) => {
+                    eprintln!("waypin: {error}");
+                    None
+                }
             }
         }
         ClipboardContentType::Text => {
@@ -83,7 +83,12 @@ fn read_clipboard() -> Option<ClipboardContent> {
 }
 
 fn read_payload(backend: ClipboardBackend, mime: Option<&str>) -> Option<Vec<u8>> {
-    match clipboard::read_output(&backend.read_args(mime), clipboard::MAX_PAYLOAD) {
+    let limit = if mime.is_some() {
+        clipboard::MAX_PAYLOAD
+    } else {
+        clipboard::MAX_TEXT
+    };
+    match clipboard::read_output(&backend.read_args(mime), limit) {
         Ok(data) => Some(data),
         Err(error) => {
             eprintln!("waypin: could not read clipboard data: {error}");
@@ -105,13 +110,32 @@ fn show_clipboard_content(
     content: &ClipboardContent,
     config: &Config,
     worker: &ClipboardWorker,
-) {
+    image_bytes: &Rc<Cell<usize>>,
+) -> bool {
+    const MAX_WINDOWS: usize = 8;
+    const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+    if app.windows().len() >= MAX_WINDOWS {
+        eprintln!("waypin: close a preview before opening another");
+        return false;
+    }
     match content {
         ClipboardContent::Text(text) => build_text_window(app, text, config, worker),
-        ClipboardContent::Image(data, mime_type) => {
-            build_image_window(app, data, mime_type, config, worker)
+        ClipboardContent::Image(image, data, mime_type) => {
+            let bytes = image.surface_bytes() + if config.copy_button { data.len() } else { 0 };
+            if image_bytes.get() + bytes > MAX_IMAGE_BYTES {
+                eprintln!("waypin: close an image preview to free memory");
+                return false;
+            }
+            let Some(window) = build_image_window(app, image, data, mime_type, config, worker)
+            else {
+                return false;
+            };
+            image_bytes.set(image_bytes.get() + bytes);
+            let image_bytes = image_bytes.clone();
+            window.connect_destroy(move |_| image_bytes.set(image_bytes.get() - bytes));
         }
     }
+    true
 }
 
 fn build_text_window(app: &Application, text: &str, config: &Config, worker: &ClipboardWorker) {
@@ -149,7 +173,7 @@ fn build_text_window(app: &Application, text: &str, config: &Config, worker: &Cl
                 let start = buffer.start_iter();
                 let end = buffer.end_iter();
                 if let Some(text_to_copy) = buffer.text(&start, &end, false) {
-                    if text_to_copy.len() <= clipboard::MAX_PAYLOAD {
+                    if text_to_copy.len() <= clipboard::MAX_TEXT {
                         worker.copy(None, glib::Bytes::from_owned(text_to_copy));
                     } else {
                         eprintln!("waypin: edited text exceeds the clipboard size limit");
@@ -241,29 +265,26 @@ fn max_window_size() -> (i32, i32) {
 
 fn build_image_window(
     app: &Application,
+    image: &Image,
     img_data: &glib::Bytes,
     mime_type: &'static str,
     config: &Config,
     worker: &ClipboardWorker,
-) {
+) -> Option<ApplicationWindow> {
+    let pixbuf = image.pixbuf();
+    let (width, height) = (pixbuf.width(), pixbuf.height());
+    let surface = pixbuf
+        .create_surface(1, None::<&gtk::gdk::Window>)
+        .filter(|s| s.status().is_ok());
+    let Some(surface) = surface else {
+        eprintln!("waypin: could not allocate image preview surface");
+        return None;
+    };
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Image");
     window.set_resizable(true);
     window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
 
-    let loader = PixbufLoader::new();
-    if loader.write(img_data).is_err() {
-        eprintln!("Failed to load image from clipboard data.");
-        return;
-    }
-    if loader.close().is_err() {
-        eprintln!("Failed to finalize image loading.");
-        return;
-    }
-    let Some(orig_pixbuf) = loader.pixbuf() else {
-        eprintln!("Failed to decode image data.");
-        return;
-    };
     prepare_window(&window, config.always_on_top);
 
     // The image is drawn scaled to whatever size the window has. A drawing
@@ -293,54 +314,31 @@ fn build_image_window(
     // Fit the image on screen keeping its aspect ratio; small images are
     // enlarged to a readable size.
     let (max_w, max_h) = max_window_size();
-    let (default_w, default_h) = waypin_lib::default_preview_size(
-        orig_pixbuf.width(),
-        orig_pixbuf.height(),
-        max_w,
-        max_h,
-        MIN_PREVIEW_LONG_SIDE,
-    );
+    let (default_w, default_h) =
+        waypin_lib::default_preview_size(width, height, max_w, max_h, MIN_PREVIEW_LONG_SIDE);
     window.set_default_size(default_w.max(100), default_h.max(100));
     window.set_size_request(100, 100);
 
-    // Scaled copy for the current (width, height, scale factor).
-    type Scaled = ((i32, i32, i32), gtk::cairo::Surface);
-    let cache: std::cell::RefCell<Option<Scaled>> = Default::default();
+    // Keep one native-size surface and let Cairo sample it at the current
+    // device scale. Resizing and scale changes need no replacement buffers.
     area.connect_draw(move |area, cr| {
         let (w, h) = (area.allocated_width(), area.allocated_height());
-        // Render at the scale factor (2 on HiDPI and fractional scaling);
-        // a 1× copy would be upscaled and blurry.
-        let scale = area.scale_factor().max(1);
-        let (new_w, new_h) = waypin_lib::compute_scaled_dimensions(
-            orig_pixbuf.width(),
-            orig_pixbuf.height(),
-            w,
-            h,
-            true,
-        );
-        if new_w <= 0 || new_h <= 0 {
-            return gtk::glib::Propagation::Proceed;
-        }
-        let key = (w, h, scale);
-        let mut cache = cache.borrow_mut();
-        if cache.as_ref().map(|(k, _)| *k) != Some(key) {
-            *cache = orig_pixbuf
-                .scale_simple(
-                    new_w * scale,
-                    new_h * scale,
-                    gtk::gdk_pixbuf::InterpType::Bilinear,
-                )
-                .and_then(|scaled| scaled.create_surface(scale, area.window().as_ref()))
-                .map(|surface| (key, surface));
-        }
-        if let Some((_, surface)) = cache.as_ref() {
-            let x = f64::from((w - new_w) / 2);
-            let y = f64::from((h - new_h) / 2);
-            if cr.set_source_surface(surface, x, y).is_ok() {
-                let _ = cr.paint();
+        let (draw_w, draw_h) = waypin_lib::compute_scaled_dimensions(width, height, w, h, true);
+        if draw_w > 0 && draw_h > 0 && cr.save().is_ok() {
+            cr.translate(f64::from(w - draw_w) / 2.0, f64::from(h - draw_h) / 2.0);
+            cr.scale(
+                f64::from(draw_w) / f64::from(width),
+                f64::from(draw_h) / f64::from(height),
+            );
+            if cr.set_source_surface(&surface, 0.0, 0.0).is_ok() {
+                cr.source().set_filter(gtk::cairo::Filter::Bilinear);
+                cr.source().set_extend(gtk::cairo::Extend::Pad);
+                cr.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
+                let _ = cr.fill();
             }
+            let _ = cr.restore();
         }
-        gtk::glib::Propagation::Proceed
+        glib::Propagation::Proceed
     });
 
     window.show_all();
@@ -348,6 +346,7 @@ fn build_image_window(
     // on top of the image.
     window.set_focus(None::<&gtk::Widget>);
     window.present();
+    Some(window)
 }
 
 /// Pick the GDK backend before `gtk::init()`. Normally GTK autodetects; with
@@ -398,12 +397,24 @@ fn run_one_shot() -> i32 {
     let app = Application::new(None, Default::default());
     // `run` fires `activate` once and returns after the last window closes.
     let preview_worker = worker.clone();
+    let content = std::cell::RefCell::new(Some(content));
+    let image_bytes = Rc::default();
+    let failed = Rc::new(Cell::new(false));
+    let failed_activation = failed.clone();
     app.connect_activate(move |app| {
-        show_clipboard_content(app, &content, &config, &preview_worker);
+        if let Some(content) = content.borrow_mut().take() {
+            failed_activation.set(!show_clipboard_content(
+                app,
+                &content,
+                &config,
+                &preview_worker,
+                &image_bytes,
+            ));
+        }
     });
     app.run();
     worker.stop(thread);
-    0
+    i32::from(failed.get())
 }
 
 fn load_icon() {
@@ -449,7 +460,6 @@ fn single_instance_lock() -> Option<std::fs::File> {
 #[cfg(feature = "global-shortcuts")]
 fn run_background() -> i32 {
     use std::cell::RefCell;
-    use std::rc::Rc;
     use std::sync::Arc;
 
     enum BackgroundEvent {
@@ -507,6 +517,7 @@ fn run_background() -> i32 {
     let main_loop_for_receiver = main_loop.clone();
     let exit_code_for_receiver = exit_code.clone();
     let preview_worker = worker.clone();
+    let image_bytes = Rc::default();
     let clipboard_source = clipboard_results.attach(None, move |content| {
         if let Some(content) = content {
             let mut app_ref = app.borrow_mut();
@@ -518,7 +529,7 @@ fn run_background() -> i32 {
                 }
                 app
             });
-            show_clipboard_content(app, &content, &config, &preview_worker);
+            show_clipboard_content(app, &content, &config, &preview_worker, &image_bytes);
         }
         preview_worker.read_finished();
         glib::ControlFlow::Continue
