@@ -169,29 +169,24 @@ fn x11_without_xclip_says_so() {
 /// Wayland session and when xclip is missing.
 #[test]
 fn x11_previews_text_set_by_xclip() {
-    use std::io::Write;
     use std::process::Stdio;
     use std::time::Duration;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+        eprintln!("skipping X11 clipboard test without a native X11 display");
         return;
     }
-    let Ok(mut xclip) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-i"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    if Command::new("xclip").arg("-version").output().is_err() {
+        eprintln!("skipping X11 clipboard test without xclip");
         return;
-    };
-    xclip
-        .stdin
-        .take()
-        .expect("xclip stdin")
-        .write_all(b"hello from x11")
-        .expect("failed to write to xclip");
-    assert!(xclip.wait().expect("xclip failed").success());
+    }
+    waypin_lib::copy_text_to_clipboard("hello from x11").expect("waypin could not copy to X11");
+    let output = Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .output()
+        .expect("could not read the copied text");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"hello from x11");
 
     let mut waypin = Command::new(env!("CARGO_BIN_EXE_waypin"))
         .stderr(Stdio::piped())

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
-use std::process::Command;
 
 use gtk::glib;
+
+pub mod clipboard;
 
 /// Desktop-entry / portal app id. The `.desktop` file must carry this name:
 /// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.
@@ -320,12 +321,7 @@ impl ClipboardBackend {
 }
 
 pub fn run_command(args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new(args[0]).args(&args[1..]).output().ok()?;
-    if output.status.success() {
-        Some(output.stdout)
-    } else {
-        None
-    }
+    clipboard::read_output(args, clipboard::MAX_PAYLOAD).ok()
 }
 
 pub fn has_mime_type(types: &str, mime: &str) -> bool {
@@ -391,34 +387,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 fn copy_to_clipboard(mime_type: Option<&str>, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let args = ClipboardBackend::detect().write_args(mime_type);
-    let program = args[0];
-    // xclip stays in the background to serve the selection; it must not hold
-    // on to our stdout/stderr.
-    let mut child = Command::new(program)
-        .args(&args[1..])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {program}: {e}"))?;
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(data)
-            .map_err(|e| format!("Failed to write clipboard data: {e}"))?;
-    }
-
-    let exit_status = child
-        .wait()
-        .map_err(|e| format!("Failed to wait for {program}: {e}"))?;
-
-    if exit_status.success() {
-        Ok(())
-    } else {
-        Err(format!("{program} command failed"))
-    }
+    clipboard::write_bytes(mime_type, &glib::Bytes::from(data)).map_err(|e| e.to_string())
 }
 
 /// Compute scaled dimensions for an image to fit within `max_w` x `max_h` while preserving

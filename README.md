@@ -37,7 +37,11 @@ window that stays on top of other windows. Close it with Esc. Each press opens
 another window, so you can pin several things at once. **Copy to Clipboard**
 puts the content back into the clipboard.
 
-You can also just run `waypin`: it shows the current clipboard once.
+You can also run `waypin` to show the current clipboard once. Each clipboard
+command has three seconds to respond. Waypin accepts up to 32 MiB per clipboard
+item and 64 KiB for the list of offered formats. These limits accommodate
+screenshots while keeping a stalled or oversized clipboard from tying up the
+viewer.
 
 ## Setup
 

@@ -1,35 +1,41 @@
 use gtk::gdk::prelude::GdkPixbufExt;
 use gtk::gdk_pixbuf::PixbufLoader;
+use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Box, Button, Orientation, ScrolledWindow, TextView};
 use waypin_lib::{
-    copy_image_to_clipboard, copy_text_to_clipboard, detect_clipboard_content_type,
-    get_image_format_from_types, run_command, ClipboardBackend, ClipboardContentType, Config,
+    clipboard, detect_clipboard_content_type, get_image_format_from_types, ClipboardBackend,
+    ClipboardContentType, Config,
 };
 
 #[cfg(feature = "global-shortcuts")]
 mod shortcut;
 
-#[derive(Clone)]
+mod worker;
+use worker::ClipboardWorker;
+
 enum ClipboardContent {
     Text(String),
-    Image(Vec<u8>, &'static str),
+    Image(glib::Bytes, &'static str),
 }
 
 /// Reads supported clipboard content without requiring GTK initialization.
 fn read_clipboard() -> Option<ClipboardContent> {
     let backend = ClipboardBackend::detect();
     let list_types = backend.list_types_args();
-    let Some(types_raw) = run_command(&list_types) else {
-        if !program_exists(list_types[0]) {
-            eprintln!(
-                "waypin needs {} to read the clipboard, but {} is not installed.",
-                backend.tool(),
-                list_types[0]
-            );
+    let types_raw = match clipboard::read_output(&list_types, clipboard::MAX_TYPES) {
+        Ok(data) => data,
+        Err(error) => {
+            if !program_exists(list_types[0]) {
+                eprintln!(
+                    "waypin needs {} to read the clipboard, but {} is not installed.",
+                    backend.tool(),
+                    list_types[0]
+                );
+            }
+            eprintln!("Could not retrieve clipboard types or clipboard is empty. {error}");
+            return None;
         }
-        eprintln!("Could not retrieve clipboard types or clipboard is empty.");
-        return None;
     };
     if types_raw.is_empty() {
         eprintln!("Could not retrieve clipboard types or clipboard is empty.");
@@ -48,7 +54,7 @@ fn read_clipboard() -> Option<ClipboardContent> {
         ClipboardContentType::Image => {
             let mime_type = get_image_format_from_types(&types)
                 .expect("image clipboard content must have a supported MIME type");
-            let image_data = run_command(&backend.read_args(Some(mime_type))).unwrap_or_default();
+            let image_data = read_payload(backend, Some(mime_type))?;
             if image_data.is_empty() {
                 eprintln!(
                     "No supported image found in clipboard or {} failed.",
@@ -56,11 +62,14 @@ fn read_clipboard() -> Option<ClipboardContent> {
                 );
                 None
             } else {
-                Some(ClipboardContent::Image(image_data, mime_type))
+                Some(ClipboardContent::Image(
+                    glib::Bytes::from_owned(image_data),
+                    mime_type,
+                ))
             }
         }
         ClipboardContentType::Text => {
-            let text = run_command(&backend.read_args(None)).unwrap_or_default();
+            let text = read_payload(backend, None)?;
             if text.is_empty() {
                 eprintln!("No text found in clipboard or {} failed.", list_types[0]);
                 None
@@ -73,6 +82,16 @@ fn read_clipboard() -> Option<ClipboardContent> {
     }
 }
 
+fn read_payload(backend: ClipboardBackend, mime: Option<&str>) -> Option<Vec<u8>> {
+    match clipboard::read_output(&backend.read_args(mime), clipboard::MAX_PAYLOAD) {
+        Ok(data) => Some(data),
+        Err(error) => {
+            eprintln!("waypin: could not read clipboard data: {error}");
+            None
+        }
+    }
+}
+
 /// Whether `program` is found in `PATH`.
 fn program_exists(program: &str) -> bool {
     std::env::var_os("PATH")
@@ -81,16 +100,21 @@ fn program_exists(program: &str) -> bool {
 
 /// Opens a fresh preview window on `app`. Each call builds an independent
 /// `ApplicationWindow`, so the daemon can show several previews at once.
-fn show_clipboard_content(app: &Application, content: &ClipboardContent, config: &Config) {
+fn show_clipboard_content(
+    app: &Application,
+    content: &ClipboardContent,
+    config: &Config,
+    worker: &ClipboardWorker,
+) {
     match content {
-        ClipboardContent::Text(text) => build_text_window(app, text, config),
+        ClipboardContent::Text(text) => build_text_window(app, text, config, worker),
         ClipboardContent::Image(data, mime_type) => {
-            build_image_window(app, data, mime_type, config)
+            build_image_window(app, data, mime_type, config, worker)
         }
     }
 }
 
-fn build_text_window(app: &Application, text: &str, config: &Config) {
+fn build_text_window(app: &Application, text: &str, config: &Config, worker: &ClipboardWorker) {
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Text");
     window.set_default_size(400, 300);
@@ -119,13 +143,16 @@ fn build_text_window(app: &Application, text: &str, config: &Config) {
         copy_btn.set_margin_top(10);
         copy_btn.set_halign(gtk::Align::End);
         let text_view_clone = text_view.clone();
+        let worker = worker.clone();
         copy_btn.connect_clicked(move |_| {
             if let Some(buffer) = text_view_clone.buffer() {
                 let start = buffer.start_iter();
                 let end = buffer.end_iter();
                 if let Some(text_to_copy) = buffer.text(&start, &end, false) {
-                    if let Err(error) = copy_text_to_clipboard(&text_to_copy) {
-                        eprintln!("Failed to copy text to clipboard: {error}");
+                    if text_to_copy.len() <= clipboard::MAX_PAYLOAD {
+                        worker.copy(None, glib::Bytes::from_owned(text_to_copy));
+                    } else {
+                        eprintln!("waypin: edited text exceeds the clipboard size limit");
                     }
                 }
             }
@@ -212,7 +239,13 @@ fn max_window_size() -> (i32, i32) {
     size.filter(|&(w, h)| w > 0 && h > 0).unwrap_or(FALLBACK)
 }
 
-fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, config: &Config) {
+fn build_image_window(
+    app: &Application,
+    img_data: &glib::Bytes,
+    mime_type: &'static str,
+    config: &Config,
+    worker: &ClipboardWorker,
+) {
     let window = ApplicationWindow::new(app);
     window.set_title("Clipboard Image");
     window.set_resizable(true);
@@ -250,13 +283,9 @@ fn build_image_window(app: &Application, img_data: &[u8], mime_type: &str, confi
         copy_btn.set_valign(gtk::Align::End);
         copy_btn.set_margin_bottom(10);
         copy_btn.set_margin_end(10);
-        let img_data_clone = img_data.to_vec();
-        let mime_type_clone = mime_type.to_string();
-        copy_btn.connect_clicked(move |_| {
-            if let Err(error) = copy_image_to_clipboard(&mime_type_clone, &img_data_clone) {
-                eprintln!("Failed to copy image to clipboard: {error}");
-            }
-        });
+        let data = img_data.clone();
+        let worker = worker.clone();
+        copy_btn.connect_clicked(move |_| worker.copy(Some(mime_type), data.clone()));
         overlay.add_overlay(&copy_btn);
     }
     window.add(&overlay);
@@ -343,18 +372,37 @@ fn init_gtk(config: &Config) {
 }
 
 fn run_one_shot() -> i32 {
-    let Some(content) = read_clipboard() else {
+    let content = match std::thread::Builder::new()
+        .name("waypin-clipboard".into())
+        .spawn(read_clipboard)
+    {
+        Ok(thread) => thread.join().expect("clipboard reader panicked"),
+        Err(error) => {
+            eprintln!("waypin: could not start clipboard reader: {error}");
+            return 1;
+        }
+    };
+    let Some(content) = content else {
         return 1;
+    };
+    let (worker, thread) = match ClipboardWorker::start(None) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("waypin: could not start clipboard worker: {error}");
+            return 1;
+        }
     };
     let config = Config::load();
 
     init_gtk(&config);
     let app = Application::new(None, Default::default());
     // `run` fires `activate` once and returns after the last window closes.
+    let preview_worker = worker.clone();
     app.connect_activate(move |app| {
-        show_clipboard_content(app, &content, &config);
+        show_clipboard_content(app, &content, &config, &preview_worker);
     });
     app.run();
+    worker.stop(thread);
     0
 }
 
@@ -402,10 +450,9 @@ fn single_instance_lock() -> Option<std::fs::File> {
 fn run_background() -> i32 {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     enum BackgroundEvent {
-        Pressed,
         NoBackend(String),
         Failed(String),
     }
@@ -427,30 +474,28 @@ fn run_background() -> i32 {
         return 0;
     };
 
-    // Listener thread -> GLib main thread. MainContext::channel is deprecated
-    // but still supported in glib 0.18; async-channel would only add deps.
     #[allow(deprecated)]
-    let (sender, receiver) =
-        gtk::glib::MainContext::channel::<BackgroundEvent>(gtk::glib::Priority::default());
+    let (results, clipboard_results) = glib::MainContext::channel(glib::Priority::DEFAULT);
+    let (worker, clipboard_thread) = match ClipboardWorker::start(Some(results)) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("waypin: could not start clipboard worker: {error}");
+            return 1;
+        }
+    };
+    let shortcut_worker = worker.clone();
+    #[allow(deprecated)]
+    let (sender, receiver) = glib::MainContext::channel(glib::Priority::DEFAULT);
     std::thread::Builder::new()
         .name("waypin-shortcut".into())
         .spawn(move || {
-            // glib's Sender is Send but not Sync; the backends need Sync.
-            let sender = Arc::new(Mutex::new(sender));
-            let sender_pressed = sender.clone();
-            let on_pressed: shortcut::OnPressed = Arc::new(move || {
-                if let Ok(s) = sender_pressed.lock() {
-                    let _ = s.send(BackgroundEvent::Pressed);
-                }
-            });
+            let on_pressed: shortcut::OnPressed = Arc::new(move || shortcut_worker.read());
             let event = match shortcut::listen(on_pressed, &trigger) {
                 Ok(()) => return,
                 Err(shortcut::ListenError::Unavailable(r)) => BackgroundEvent::NoBackend(r),
                 Err(shortcut::ListenError::Failed(e)) => BackgroundEvent::Failed(e),
             };
-            if let Ok(s) = sender.lock() {
-                let _ = s.send(event);
-            };
+            let _ = sender.send(event);
         })
         .expect("spawn shortcut listener thread");
 
@@ -461,26 +506,25 @@ fn run_background() -> i32 {
     let main_loop = gtk::glib::MainLoop::new(None, false);
     let main_loop_for_receiver = main_loop.clone();
     let exit_code_for_receiver = exit_code.clone();
-    let _receiver = receiver.attach(None, move |event| {
+    let preview_worker = worker.clone();
+    let clipboard_source = clipboard_results.attach(None, move |content| {
+        if let Some(content) = content {
+            let mut app_ref = app.borrow_mut();
+            let app = app_ref.get_or_insert_with(|| {
+                init_gtk(&config);
+                let app = Application::new(None, Default::default());
+                if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
+                    eprintln!("waypin: GTK application: {e}");
+                }
+                app
+            });
+            show_clipboard_content(app, &content, &config, &preview_worker);
+        }
+        preview_worker.read_finished();
+        glib::ControlFlow::Continue
+    });
+    receiver.attach(None, move |event| {
         match event {
-            BackgroundEvent::Pressed => {
-                let Some(content) = read_clipboard() else {
-                    return gtk::glib::ControlFlow::Continue;
-                };
-                let mut app_ref = app.borrow_mut();
-                let app = app_ref.get_or_insert_with(|| {
-                    init_gtk(&config);
-                    let app = Application::new(None, Default::default());
-                    // Windows may only be added after `startup`, which
-                    // `register` emits (one-shot mode gets it from `run`).
-                    if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
-                        eprintln!("waypin: GTK application: {e}");
-                    }
-                    app
-                });
-                show_clipboard_content(app, &content, &config);
-                return gtk::glib::ControlFlow::Continue;
-            }
             BackgroundEvent::NoBackend(reasons) => {
                 eprintln!(
                     "waypin: this session offers no global shortcut ({reasons}).\n\
@@ -497,6 +541,8 @@ fn run_background() -> i32 {
     });
 
     main_loop.run();
+    clipboard_source.remove();
+    worker.stop(clipboard_thread);
     exit_code.get()
 }
 
