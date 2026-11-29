@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Waypin
+GenericName=Clipboard Viewer
+Comment=Show the clipboard's text or image in a window
+Exec=waypin
+Icon=edit-paste
+Terminal=false
+StartupNotify=false
+Categories=Utility;GTK;
+Keywords=clipboard;paste;preview;
