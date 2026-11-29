@@ -1,4 +1,250 @@
+use std::path::PathBuf;
 use std::process::Command;
+
+use gtk::glib;
+
+/// Desktop-entry / portal app id. The `.desktop` file must carry this name:
+/// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.
+pub const APP_ID: &str = "io.github.xxanqw.waypin";
+
+/// Default global shortcut (XDG shortcut syntax). Meta+V belongs to Klipper on KDE.
+pub const DEFAULT_TRIGGER: &str = "LOGO+SHIFT+v";
+
+/// `$XDG_CONFIG_HOME/waypin`, falling back to `~/.config/waypin`.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|config| config.join("waypin"))
+}
+
+/// User settings from `$XDG_CONFIG_HOME/waypin/config` (INI syntax):
+///
+/// ```ini
+/// [preview]
+/// always-on-top=false
+///
+/// [shortcut]
+/// enabled=true
+/// trigger=LOGO+SHIFT+v
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Keep preview windows above other windows.
+    pub always_on_top: bool,
+    /// Whether `--background` registers a global shortcut at all.
+    pub shortcut_enabled: bool,
+    /// Shortcut suggested to the portal and grabbed on X11.
+    pub shortcut_trigger: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            always_on_top: false,
+            shortcut_enabled: true,
+            shortcut_trigger: DEFAULT_TRIGGER.to_string(),
+        }
+    }
+}
+
+impl Config {
+    /// Parse the config file text. Missing keys keep their defaults; invalid
+    /// values are reported in the returned warnings and also keep the default.
+    pub fn parse(text: &str) -> Result<(Self, Vec<String>), String> {
+        let file = glib::KeyFile::new();
+        file.load_from_data(text, glib::KeyFileFlags::NONE)
+            .map_err(|e| e.to_string())?;
+        let mut config = Self::default();
+        let mut warnings = Vec::new();
+        let mut check = |group: &str, key: &str, result: Result<(), glib::Error>| {
+            if let Err(e) = result {
+                let missing = e.matches(glib::KeyFileError::KeyNotFound)
+                    || e.matches(glib::KeyFileError::GroupNotFound);
+                if !missing {
+                    warnings.push(format!("[{group}] {key}: {e}"));
+                }
+            }
+        };
+        check(
+            "preview",
+            "always-on-top",
+            file.boolean("preview", "always-on-top")
+                .map(|v| config.always_on_top = v),
+        );
+        check(
+            "shortcut",
+            "enabled",
+            file.boolean("shortcut", "enabled")
+                .map(|v| config.shortcut_enabled = v),
+        );
+        check(
+            "shortcut",
+            "trigger",
+            file.string("shortcut", "trigger").map(|v| {
+                let v = v.trim();
+                if !v.is_empty() {
+                    config.shortcut_trigger = v.to_string();
+                }
+            }),
+        );
+        Ok((config, warnings))
+    }
+
+    /// Load the user config; a missing file means defaults. Problems are
+    /// printed to stderr and never fatal.
+    pub fn load() -> Self {
+        let Some(path) = config_dir().map(|dir| dir.join("config")) else {
+            return Self::default();
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("waypin: {}: {e}", path.display());
+                return Self::default();
+            }
+        };
+        match Self::parse(&text) {
+            Ok((config, warnings)) => {
+                for warning in warnings {
+                    eprintln!("waypin: {}: {warning}", path.display());
+                }
+                config
+            }
+            Err(e) => {
+                eprintln!("waypin: {}: {e}", path.display());
+                Self::default()
+            }
+        }
+    }
+}
+
+/// Modifier keys of a shortcut.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
+/// A shortcut in XDG shortcut syntax, e.g. `LOGO+SHIFT+v` or `CTRL+ALT+Print`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trigger {
+    pub modifiers: Modifiers,
+    /// XKB keysym name of the key, as written.
+    pub key: String,
+}
+
+impl Trigger {
+    /// Parse `MOD+MOD+key`. Modifiers are case-insensitive; SUPER and META are
+    /// accepted as LOGO, CONTROL as CTRL.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+        let (key, mods) = parts
+            .split_last()
+            .filter(|(key, _)| !key.is_empty())
+            .ok_or_else(|| format!("shortcut {text:?} has no key"))?;
+        let mut modifiers = Modifiers::default();
+        for m in mods {
+            match m.to_ascii_uppercase().as_str() {
+                "CTRL" | "CONTROL" => modifiers.ctrl = true,
+                "ALT" => modifiers.alt = true,
+                "SHIFT" => modifiers.shift = true,
+                "LOGO" | "SUPER" | "META" => modifiers.logo = true,
+                other => return Err(format!("unknown modifier {other:?} in {text:?}")),
+            }
+        }
+        Ok(Self {
+            modifiers,
+            key: key.to_string(),
+        })
+    }
+
+    /// Canonical XDG shortcut string for the portal's `preferred_trigger`.
+    pub fn to_portal_string(&self) -> String {
+        let m = self.modifiers;
+        let mut parts: Vec<&str> = Vec::new();
+        if m.ctrl {
+            parts.push("CTRL");
+        }
+        if m.alt {
+            parts.push("ALT");
+        }
+        if m.shift {
+            parts.push("SHIFT");
+        }
+        if m.logo {
+            parts.push("LOGO");
+        }
+        parts.push(&self.key);
+        parts.join("+")
+    }
+
+    /// The key's X11 keysym, for the keys a shortcut realistically uses.
+    pub fn keysym(&self) -> Option<u32> {
+        keysym_from_name(&self.key)
+    }
+}
+
+/// X11 keysym for an XKB key name: letters, digits, F1–F35 and common named keys.
+pub fn keysym_from_name(name: &str) -> Option<u32> {
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphanumeric() {
+            return Some(c.to_ascii_lowercase() as u32);
+        }
+    }
+    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+        if (1..=35).contains(&n) {
+            return Some(0xffbe + n - 1);
+        }
+    }
+    let keysym = match name.to_ascii_lowercase().as_str() {
+        "print" => 0xff61,
+        "space" => 0x20,
+        "return" => 0xff0d,
+        "escape" => 0xff1b,
+        "tab" => 0xff09,
+        "backspace" => 0xff08,
+        "insert" => 0xff63,
+        "delete" => 0xffff,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "page_up" | "prior" => 0xff55,
+        "page_down" | "next" => 0xff56,
+        "pause" => 0xff13,
+        "scroll_lock" => 0xff14,
+        "grave" => 0x60,
+        "minus" => 0x2d,
+        "equal" => 0x3d,
+        "comma" => 0x2c,
+        "period" => 0x2e,
+        "slash" => 0x2f,
+        "backslash" => 0x5c,
+        "semicolon" => 0x3b,
+        "apostrophe" => 0x27,
+        "bracketleft" => 0x5b,
+        "bracketright" => 0x5d,
+        _ => return None,
+    };
+    Some(keysym)
+}
+
+/// Whether GTK should run on XWayland so that keep-above works. GTK3 can't
+/// keep a native Wayland window on top, but KWin, Mutter and other X11 window
+/// managers honour `_NET_WM_STATE_ABOVE` for XWayland windows. Hyprland is
+/// left native: there a window rule pins the preview (see README).
+pub fn use_xwayland_for_on_top(
+    always_on_top: bool,
+    wayland: bool,
+    x11_display: bool,
+    hyprland: bool,
+) -> bool {
+    always_on_top && wayland && x11_display && !hyprland
+}
 
 /// The command-line tool used to read and write the clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +464,78 @@ pub fn default_preview_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_defaults_when_empty() {
+        let (config, warnings) = Config::parse("").unwrap();
+        assert_eq!(config, Config::default());
+        assert!(!config.always_on_top);
+        assert!(config.shortcut_enabled);
+        assert_eq!(config.shortcut_trigger, DEFAULT_TRIGGER);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn config_reads_all_keys() {
+        let text = "[preview]\nalways-on-top=true\n\n[shortcut]\nenabled=false\ntrigger= CTRL+ALT+Print \n";
+        let (config, warnings) = Config::parse(text).unwrap();
+        assert!(config.always_on_top);
+        assert!(!config.shortcut_enabled);
+        assert_eq!(config.shortcut_trigger, "CTRL+ALT+Print");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn config_invalid_value_warns_and_keeps_default() {
+        let (config, warnings) = Config::parse("[preview]\nalways-on-top=sometimes\n").unwrap();
+        assert!(!config.always_on_top);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("always-on-top"), "{warnings:?}");
+    }
+
+    #[test]
+    fn config_rejects_garbage() {
+        assert!(Config::parse("this is not an ini file").is_err());
+    }
+
+    #[test]
+    fn trigger_parses_modifiers_and_key() {
+        let t = Trigger::parse("LOGO+SHIFT+v").unwrap();
+        assert_eq!(
+            t.modifiers,
+            Modifiers {
+                logo: true,
+                shift: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(t.key, "v");
+        assert_eq!(t.keysym(), Some(0x76));
+
+        let t = Trigger::parse("super + control + alt + F12").unwrap();
+        assert!(t.modifiers.logo && t.modifiers.ctrl && t.modifiers.alt && !t.modifiers.shift);
+        assert_eq!(t.keysym(), Some(0xffc9));
+        assert_eq!(t.to_portal_string(), "CTRL+ALT+LOGO+F12");
+
+        assert_eq!(Trigger::parse("Print").unwrap().keysym(), Some(0xff61));
+    }
+
+    #[test]
+    fn trigger_rejects_bad_input() {
+        assert!(Trigger::parse("").is_err());
+        assert!(Trigger::parse("SHIFT+").is_err());
+        assert!(Trigger::parse("HYPER+v").is_err());
+        assert_eq!(Trigger::parse("LOGO+XF86Paste").unwrap().keysym(), None);
+    }
+
+    #[test]
+    fn xwayland_only_when_on_top_is_wanted_and_possible() {
+        assert!(use_xwayland_for_on_top(true, true, true, false));
+        assert!(!use_xwayland_for_on_top(false, true, true, false));
+        assert!(!use_xwayland_for_on_top(true, false, true, false)); // X11 session
+        assert!(!use_xwayland_for_on_top(true, true, false, false)); // no XWayland
+        assert!(!use_xwayland_for_on_top(true, true, true, true)); // Hyprland
+    }
 
     #[test]
     fn default_preview_size_keeps_normal_images() {

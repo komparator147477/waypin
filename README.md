@@ -15,18 +15,50 @@
 
 ## Running
 
-Just launch `waypin` with no arguments — it reads the clipboard once, shows a preview window, and exits when you close it.
+`waypin` with no arguments reads the clipboard once, shows a preview window,
+and exits when you close it (Esc closes it too). Binding this command to a key
+works on every desktop and window manager.
 
 On Wayland, waypin uses `wl-paste`/`wl-copy` from wl-clipboard. In an X11 session
 (`DISPLAY` set, no `WAYLAND_DISPLAY`) it uses `xclip` instead, so install `xclip` there.
 
-### Hyprland preview windows
+## Global shortcut
 
-On Hyprland, previews use ordinary windows even when built with `pin-on-top`.
-This preserves the title bar, close button, resizing, and compositor window
-controls. Layer-shell surfaces bypass window rules and can collapse to the
-minimum widget size, so they are unsuitable for these interactive previews.
-Add a floating/pinned rule to `hyprland.lua` to keep previews visible:
+`waypin --background` stays running and opens a new preview on every press of
+a global shortcut (default **Super+Shift+V**; Super+V belongs to Klipper on
+KDE). It picks what the session supports:
+
+| Session | How | Setup |
+| --- | --- | --- |
+| KDE Plasma, GNOME, other desktops with xdg-desktop-portal GlobalShortcuts | portal | none: the package autostarts the daemon at login; KDE asks once to confirm the key (you can choose another there) |
+| Hyprland | Hyprland's global-shortcut protocol | bind it in `hyprland.lua` (below) |
+| X11 (any window manager) | key grab on the root window | none with XDG autostart; otherwise start `waypin --background` from your WM's autostart |
+| sway, river, labwc, … | — | these have no global-shortcut API for clients: bind the command `waypin` instead |
+
+Tested on KDE Plasma 6.8 (Wayland) and Hyprland 0.57; the X11 grab on
+XWayland and Xvfb. GNOME (48+ has the portal) is untested — reports welcome.
+
+The portal identifies waypin by its desktop entry
+`io.github.xxanqw.waypin.desktop`; without it installed the portal refuses
+the shortcut. Package installs include it; for a manual install copy
+`data/io.github.xxanqw.waypin.desktop` to `~/.local/share/applications/`.
+
+The daemon is event-driven and only initializes GTK on the first press. Only
+one runs per session; with no shortcut support it prints why and exits with
+status 0. Messages go to stderr (`journalctl --user -u waypin.service -f` for
+the systemd unit).
+
+### Hyprland
+
+```lua
+hl.bind("SUPER + SHIFT + V", hl.dsp.global("waypin:toggle"))
+hl.on("hyprland.start", function () hl.exec_cmd("waypin --background") end)
+```
+
+Instead of `hl.on`, `systemctl --user enable --now waypin.service` works when
+your session starts `graphical-session.target`.
+
+Previews are ordinary windows. To float, center and pin them, add a rule:
 
 ```lua
 hl.window_rule({
@@ -38,7 +70,35 @@ hl.window_rule({
 })
 ```
 
-### Look
+## Configuration
+
+`~/.config/waypin/config` (`$XDG_CONFIG_HOME/waypin/config`), all keys optional:
+
+```ini
+[preview]
+# Keep previews above other windows. Default: false.
+always-on-top=false
+
+[shortcut]
+# Set to false to keep --background from registering a shortcut.
+enabled=true
+# XDG shortcut syntax: CTRL, ALT, SHIFT, LOGO + an XKB key name.
+# Suggested to the portal, grabbed as-is on X11. Hyprland uses hyprland.lua.
+trigger=LOGO+SHIFT+v
+```
+
+Restart a running daemon after changing it.
+
+### Always on top
+
+GTK3 can't keep a native Wayland window on top, so with `always-on-top=true`
+in a Wayland session waypin opens its previews through XWayland and asks the
+window manager to keep them above (EWMH `_NET_WM_STATE_ABOVE`). This works on
+KDE Plasma (tested) and other compositors whose XWayland window manager honors
+it. On X11 it works directly. On Hyprland previews stay native: use the window
+rule above.
+
+## Look
 
 Image previews open at the image's aspect ratio (fit to the screen, never
 upscaled) with the copy button floating in the corner, and are drawn at the
@@ -57,44 +117,8 @@ window.waypin-preview textview,
 window.waypin-preview textview text { background-color: transparent; }
 ```
 
-## Background mode (Hyprland global shortcut)
-
-Build with the `global-shortcuts` feature to enable the background daemon:
-
-```bash
-cargo build --release --features global-shortcuts
-```
-
-Run `waypin --background` to register the `waypin:toggle` global shortcut and stay running. Each shortcut press opens a fresh, independent preview window. The daemon is event-driven and lazily initializes GTK on the first press, so idle RSS sits around 1–2 MB.
-
-Outside Hyprland, or when no Wayland display is available, `waypin --background` prints a `waypin: background shortcut listener failed: ...` error to stderr and exits with status 1. It does not open a preview window. When started by the supplied systemd service, inspect these errors with:
-
-```bash
-journalctl --user -u waypin.service -f
-```
-
-### Bind the shortcut in `hyprland.lua`
-
-```lua
-hl.bind("SUPER + V", hl.dsp.global("waypin:toggle"))
-```
-
-### systemd user service (recommended)
-
-A `systemd/waypin.service` unit is provided. The unit self-skips on non-Hyprland sessions via `ConditionPathExists=/usr/bin/Hyprland` and `ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland`, so it is safe to install unconditionally.
-
-```bash
-# After installing the package (or copying the unit manually to
-# /usr/lib/systemd/user/ or ~/.config/systemd/user/):
-systemctl --user enable --now waypin.service
-```
-
-Resource caps force the daemon into ultra-low-power mode: `MemoryMax=48M`, `Nice=19`, `CPUWeight=20`. The daemon restarts on crash (`Restart=on-failure`).
-
 ## Arch Linux package
 
-The package enables both `global-shortcuts` and `pin-on-top`. Pacman prints the Hyprland binding and user-service setup instructions after installation and upgrades. Restart an enabled daemon after an upgrade:
-
-```bash
-systemctl --user restart waypin.service
-```
+The package installs the binary, the desktop entry, an XDG autostart entry for
+the daemon and the `waypin.service` user unit. Pacman prints the per-desktop
+setup after installation and upgrades.

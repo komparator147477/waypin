@@ -53,29 +53,58 @@ fn arguments_print_usage_without_initializing_gtk() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
 }
 
+/// `waypin --background` in a session with no display and no D-Bus, and with
+/// an empty config, runtime and PATH so the developer's own session can't leak in.
 #[cfg(feature = "global-shortcuts")]
-#[test]
-fn background_mode_fails_without_wayland_before_initializing_gtk() {
-    let bin = env!("CARGO_BIN_EXE_waypin");
-    let runtime_dir = tempfile::tempdir().expect("failed to create empty runtime directory");
-
-    let output = Command::new(bin)
+fn background_command(config: &str) -> (Command, [TempDir; 2]) {
+    let runtime_dir = tempfile::tempdir().expect("failed to create runtime directory");
+    let config_home = tempfile::tempdir().expect("failed to create config directory");
+    fs::create_dir(config_home.path().join("waypin")).expect("failed to create config dir");
+    fs::write(config_home.path().join("waypin/config"), config).expect("failed to write config");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_waypin"));
+    command
         .arg("--background")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/waypin-test-bus",
+        )
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
-        .output()
-        .expect("failed to execute waypin");
+        .env("XDG_CONFIG_HOME", config_home.path());
+    (command, [runtime_dir, config_home])
+}
 
-    assert_eq!(output.status.code(), Some(1));
+#[cfg(feature = "global-shortcuts")]
+#[test]
+fn background_mode_without_any_shortcut_backend_says_to_bind_the_command() {
+    let (mut command, _dirs) = background_command("");
+    let output = command.output().expect("failed to execute waypin");
+
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // Exit 0: nothing is broken, and systemd's Restart=on-failure must not loop.
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
     assert!(
-        stderr.starts_with(
-            "waypin: background shortcut listener failed: could not connect to the Wayland display:"
-        ),
+        stderr.contains("this session offers no global shortcut"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Bind the command `waypin`"),
         "unexpected stderr: {stderr}"
     );
     assert!(output.stdout.is_empty());
+}
+
+#[cfg(feature = "global-shortcuts")]
+#[test]
+fn background_mode_can_be_disabled_in_the_config() {
+    let (mut command, _dirs) = background_command("[shortcut]\nenabled=false\n");
+    let output = command.output().expect("failed to execute waypin");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(stderr.contains("disabled"), "unexpected stderr: {stderr}");
 }
 
 #[test]
@@ -181,33 +210,137 @@ fn x11_previews_text_set_by_xclip() {
     );
 }
 
-#[cfg(feature = "pin-on-top")]
-mod pin_on_top_tests {
-    #[test]
-    fn layer_shell_probe_does_not_panic() {
-        if std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err() {
-            return;
+/// Collect a child's stderr lines on a thread so the test can wait for them.
+#[cfg(feature = "global-shortcuts")]
+fn stderr_lines(child: &mut std::process::Child) -> std::sync::mpsc::Receiver<String> {
+    use std::io::BufRead;
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
         }
-        if gtk::init().is_err() {
-            return;
+    });
+    rx
+}
+
+/// Wait until a line containing `needle` arrives; returns everything seen.
+#[cfg(feature = "global-shortcuts")]
+fn wait_for_line(
+    rx: &std::sync::mpsc::Receiver<String>,
+    needle: &str,
+    seen: &mut Vec<String>,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                let found = line.contains(needle);
+                seen.push(line);
+                if found {
+                    return true;
+                }
+            }
+            Err(_) => return false,
         }
-        let _supported = gtk_layer_shell::is_supported();
     }
+    false
+}
 
-    #[test]
-    fn pin_on_top_binary_runs_without_panic() {
-        let bin = env!("CARGO_BIN_EXE_waypin");
-        let output = std::process::Command::new("sh")
-            .args(["-c", &format!("DISPLAY=:99 timeout 5 {bin}")])
-            .output();
+/// Press `keysyms` together through XTEST, then release them.
+#[cfg(feature = "global-shortcuts")]
+fn press_keys(keysyms: &[u32]) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::wrapper::ConnectionExt as _;
 
-        let Ok(output) = output else {
-            return;
-        };
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !stderr.contains("panicked"),
-            "pin-on-top binary panicked; stderr: {stderr}"
-        );
+    let (conn, screen) = x11rb::connect(None).expect("connect to X");
+    let root = conn.setup().roots[screen].root;
+    let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
+    let mapping = conn
+        .get_keyboard_mapping(min, max - min + 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let per = usize::from(mapping.keysyms_per_keycode);
+    let keycodes: Vec<u8> = keysyms
+        .iter()
+        .map(|sym| {
+            let i = mapping
+                .keysyms
+                .chunks(per)
+                .position(|syms| syms.contains(sym))
+                .unwrap_or_else(|| panic!("no keycode for keysym {sym:#x}"));
+            min + i as u8
+        })
+        .collect();
+    for &key in &keycodes {
+        conn.xtest_fake_input(KEY_PRESS_EVENT, key, 0, root, 0, 0, 0)
+            .unwrap();
     }
+    for &key in keycodes.iter().rev() {
+        conn.xtest_fake_input(KEY_RELEASE_EVENT, key, 0, root, 0, 0, 0)
+            .unwrap();
+    }
+    conn.sync().unwrap();
+}
+
+/// End to end on a real X server (CI: xvfb): the daemon grabs the configured
+/// key on the root window, a press through XTEST makes it read the clipboard,
+/// and a second daemon refuses to start. Skipped without an X display.
+#[cfg(feature = "global-shortcuts")]
+#[test]
+fn x11_background_daemon_reacts_to_its_shortcut() {
+    use std::process::Stdio;
+
+    let Some(display) = std::env::var_os("DISPLAY").filter(|d| !d.is_empty()) else {
+        return;
+    };
+    // The clipboard holds something waypin can't show, so a press is
+    // reported on stderr without opening a window.
+    let mock_bin_dir = mock_program(
+        "xclip",
+        "#!/bin/sh\nprintf 'TARGETS\\napplication/pdf\\n'\n",
+    );
+    let (mut command, _dirs) = background_command("[shortcut]\ntrigger=CTRL+SHIFT+F12\n");
+    command
+        .env("DISPLAY", &display)
+        .env("PATH", mock_bin_dir.path())
+        .stderr(Stdio::piped());
+    let mut daemon = command
+        .spawn()
+        .expect("failed to start waypin --background");
+    let rx = stderr_lines(&mut daemon);
+    let mut seen = Vec::new();
+
+    let listening = wait_for_line(&rx, "listening for the X11 global shortcut", &mut seen);
+    let pressed = listening && {
+        press_keys(&[0xffe3, 0xffe1, 0xffc9]); // Control_L, Shift_L, F12
+        wait_for_line(&rx, "Clipboard does not contain supported", &mut seen)
+    };
+
+    let (mut second, _second_dirs) = background_command("");
+    let second = second
+        .env("DISPLAY", &display)
+        // Same runtime dir, so the same lock file.
+        .env("XDG_RUNTIME_DIR", _dirs[0].path())
+        .output()
+        .expect("failed to run a second daemon");
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(listening, "daemon never grabbed the key; stderr: {seen:?}");
+    assert!(pressed, "daemon ignored the key press; stderr: {seen:?}");
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(0), "stderr: {second_stderr}");
+    assert!(
+        second_stderr.contains("already running"),
+        "unexpected stderr: {second_stderr}"
+    );
 }
