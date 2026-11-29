@@ -11,7 +11,8 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/waypin --background
+# Bare name: systemd finds it in /usr/bin or /usr/local/bin.
+ExecStart=waypin --background
 Restart=on-failure
 RestartSec=3
 
