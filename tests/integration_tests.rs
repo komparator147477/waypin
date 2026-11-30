@@ -525,7 +525,8 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
 
         let (mut conflict, _dirs) = background_command("[shortcut]\ntrigger=CTRL+SHIFT+F12\n");
         let conflict = conflict.env("DISPLAY", &display).output().unwrap();
-        conflict_ok = conflict.status.code() == Some(1)
+        // A taken key is permanent: exit 2 so systemd does not restart.
+        conflict_ok = conflict.status.code() == Some(2)
             && String::from_utf8_lossy(&conflict.stderr).contains("is already taken");
     }
 
