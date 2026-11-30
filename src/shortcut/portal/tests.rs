@@ -260,7 +260,7 @@ fn exercise(scenario: Scenario, cancel_pending: bool) -> (Result<(), ListenError
                 &listener,
                 "CTRL+Print",
                 Duration::from_secs(1),
-                Duration::from_millis(350),
+                None,
             );
             if scenario == Scenario::OwnerReplaced
                 && matches!(result, Err(ListenError::Transient(_)))
@@ -270,7 +270,7 @@ fn exercise(scenario: Scenario, cancel_pending: bool) -> (Result<(), ListenError
                     &listener,
                     "CTRL+Print",
                     Duration::from_secs(1),
-                    Duration::from_millis(350),
+                    None,
                 );
                 assert!(matches!(next, Err(ListenError::Cancelled)), "{next:?}");
             }
@@ -290,12 +290,13 @@ fn early_response_and_user_cancellation() {
 }
 
 #[test]
-fn missing_interactive_response_closes_request() {
+fn missing_interactive_response_waits_until_shutdown() {
+    // The confirmation dialog may stay open indefinitely; only shutdown
+    // (here after four seconds) ends the pending BindShortcuts request.
+    let started = std::time::Instant::now();
     let (result, closed) = exercise(Scenario::Missing, false);
-    assert!(
-        matches!(result, Err(ListenError::Failed(ref reason)) if reason.contains("timeout")),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(ListenError::Cancelled)), "{result:?}");
+    assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(closed, 1);
 }
 

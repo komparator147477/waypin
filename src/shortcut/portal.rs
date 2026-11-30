@@ -22,7 +22,10 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const SHORTCUT_ID: &str = "toggle";
 const CALL_TIMEOUT_MS: i32 = 5_000;
 const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
-const BIND_TIMEOUT: Duration = Duration::from_secs(300);
+// BindShortcuts may open a confirmation dialog (KDE asks on first use).
+// Wait for the user however long it takes: a timeout would end the daemon
+// while the dialog is still open.
+const BIND_TIMEOUT: Option<Duration> = None;
 
 type Dict = HashMap<String, Variant>;
 type Response = (u32, Dict);
@@ -163,7 +166,7 @@ impl Session {
         context: &glib::MainContext,
         closed: &Cell<bool>,
         method: &str,
-        timeout: Duration,
+        timeout: Option<Duration>,
         build_args: impl FnOnce(&str) -> Variant,
     ) -> Result<Dict, ListenError> {
         let token = new_token();
@@ -212,29 +215,31 @@ impl Session {
         // can return another path. Callbacks queued during call_sync only run
         // once this context is iterated, after we have the returned path.
         *path.borrow_mut() = handle.as_str().to_owned();
-        let timer = glib::timeout_source_new(timeout, None, glib::Priority::DEFAULT, || {
-            glib::ControlFlow::Break
+        let timer = timeout.map(|timeout| {
+            let timer = glib::timeout_source_new(timeout, None, glib::Priority::DEFAULT, || {
+                glib::ControlFlow::Break
+            });
+            timer.attach(Some(context));
+            timer
         });
-        timer.attach(Some(context));
-        while !self.interrupted(closed) && !timer.is_destroyed() && response.borrow().is_none() {
+        let expired = || timer.as_ref().is_some_and(|timer| timer.is_destroyed());
+        while !self.interrupted(closed) && !expired() && response.borrow().is_none() {
             context.iteration(true);
         }
-        let expired = timer.is_destroyed();
-        timer.destroy();
+        let expired = expired();
+        if let Some(timer) = timer {
+            timer.destroy();
+        }
 
         if self.interrupted(closed) || expired {
             self.close(handle.as_str(), REQUEST);
             return if self.interrupted(closed) {
                 self.interruption(closed)
             } else {
-                // A missing reply from an interactive dialog must not keep
-                // reopening the dialog. Noninteractive requests may retry.
-                let message = format!("portal {method}: no response before timeout");
-                Err(if method == "BindShortcuts" {
-                    ListenError::Failed(message)
-                } else {
-                    ListenError::Transient(message)
-                })
+                // Only noninteractive requests have a deadline; they may retry.
+                Err(ListenError::Transient(format!(
+                    "portal {method}: no response before timeout"
+                )))
             };
         }
         match response.take().flatten() {
@@ -277,7 +282,7 @@ impl Session {
         listener: &Listener<'_>,
         trigger: &str,
         create_timeout: Duration,
-        bind_timeout: Duration,
+        bind_timeout: Option<Duration>,
     ) -> Result<(), ListenError> {
         let owner = Rc::new(RefCell::new(String::new()));
         let _owner_subscription = Subscription(
@@ -357,14 +362,19 @@ impl Session {
             )),
         );
         let result = (|| {
-            let results =
-                self.request(context, &closed, "CreateSession", create_timeout, |token| {
+            let results = self.request(
+                context,
+                &closed,
+                "CreateSession",
+                Some(create_timeout),
+                |token| {
                     (dict([
                         ("handle_token", token.to_variant()),
                         ("session_handle_token", session_token.to_variant()),
                     ]),)
                         .to_variant()
-                })?;
+                },
+            )?;
             // The portal spec documents a historical string type for this
             // result; accept an object path too, validating either value.
             let session = results
