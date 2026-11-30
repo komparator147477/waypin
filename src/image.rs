@@ -59,7 +59,7 @@ impl Image {
 }
 
 pub fn decode(data: &[u8], mime: &str) -> Result<Image, ImageError> {
-    let (width, height) = match mime {
+    let (mut width, mut height) = match mime {
         "image/png" => png_size(data),
         "image/jpeg" => jpeg_size(data),
         "image/gif" => gif_size(data),
@@ -68,7 +68,14 @@ pub fn decode(data: &[u8], mime: &str) -> Result<Image, ImageError> {
     .ok_or(ImageError::Invalid)?;
     check_size(width, height)?;
     let gif_end = if mime == "image/gif" {
-        Some(gif_first_frame_end(data, width, height).ok_or(ImageError::Invalid)?)
+        let (end, frame_right, frame_bottom) =
+            gif_first_frame_end(data).ok_or(ImageError::Invalid)?;
+        // Many GIFs in the wild draw their first frame past the logical
+        // screen; gdk-pixbuf and browsers grow the canvas instead of failing.
+        width = width.max(frame_right);
+        height = height.max(frame_bottom);
+        check_size(width, height)?;
+        Some(end)
     } else {
         None
     };
@@ -165,7 +172,8 @@ fn gif_palette_len(flags: u8) -> usize {
     }
 }
 
-fn gif_first_frame_end(data: &[u8], width: u32, height: u32) -> Option<usize> {
+/// Returns the end of the first frame and its right and bottom edges.
+fn gif_first_frame_end(data: &[u8]) -> Option<(usize, u32, u32)> {
     fn skip_blocks(data: &[u8], mut index: usize) -> Option<usize> {
         loop {
             let size = usize::from(*data.get(index)?);
@@ -186,11 +194,11 @@ fn gif_first_frame_end(data: &[u8], width: u32, height: u32) -> Option<usize> {
                 let y = gif_u16(data, index + 3)?;
                 let w = gif_u16(data, index + 5)?;
                 let h = gif_u16(data, index + 7)?;
-                if w == 0 || h == 0 || x + w > width || y + h > height {
+                if w == 0 || h == 0 {
                     return None;
                 }
                 let len = gif_palette_len(*data.get(index + 9)?);
-                return skip_blocks(data, index + 11 + len);
+                return Some((skip_blocks(data, index + 11 + len)?, x + w, y + h));
             }
             _ => return None,
         }
@@ -253,5 +261,9 @@ mod tests {
         let mut oversized_frame = data.to_vec();
         oversized_frame[29] = 0xff;
         assert!(decode(&oversized_frame, "image/gif").is_err());
+        // A first frame larger than the logical screen grows the canvas.
+        let mut small_screen = data.to_vec();
+        small_screen[30] = 1; // first frame at y=1 on a 1x1 screen
+        assert!(decode(&small_screen, "image/gif").is_ok());
     }
 }
