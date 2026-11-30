@@ -99,13 +99,7 @@ impl Session {
             CALL_TIMEOUT_MS,
             Some(stop),
         )
-        .map_err(|error| {
-            if error.matches(gio::IOErrorEnum::TimedOut) {
-                call_error("version", &error)
-            } else {
-                ListenError::Unavailable(format!("no portal GlobalShortcuts backend ({error})"))
-            }
-        })?;
+        .map_err(|error| probe_error(&error))?;
         let lost = gio::Cancellable::new();
         let disconnected = lost.clone();
         bus.connect_closed(move |_, _, _| disconnected.cancel());
@@ -460,6 +454,27 @@ fn call_error(method: &str, error: &glib::Error) -> ListenError {
 
 // gio 0.18 does not expose GDBusError. GLib prefixes remote errors with
 // the untranslated D-Bus error name.
+/// Classifies a failed GlobalShortcuts version probe. A session without a
+/// portal, or whose portal lacks GlobalShortcuts, has no portal shortcut and
+/// the daemon exits 0. A portal that is installed but cannot be started right
+/// now (being restarted, masked, crashing during activation) is transient, so
+/// the daemon retries and, once retries run out, exits for systemd to restart.
+fn probe_error(error: &glib::Error) -> ListenError {
+    let unavailable =
+        || ListenError::Unavailable(format!("no portal GlobalShortcuts backend ({error})"));
+    match remote_code(error) {
+        Some("NameHasNoOwner" | "NoReply" | "Timeout" | "Disconnected") => {
+            ListenError::Transient(format!("the portal could not be started ({error})"))
+        }
+        Some(code) if code.starts_with("Spawn.") => {
+            ListenError::Transient(format!("the portal could not be started ({error})"))
+        }
+        Some(_) => unavailable(),
+        None if error.matches(gio::IOErrorEnum::TimedOut) => call_error("version", error),
+        None => unavailable(),
+    }
+}
+
 fn remote_code(error: &glib::Error) -> Option<&str> {
     error
         .message()

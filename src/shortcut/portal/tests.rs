@@ -333,3 +333,27 @@ fn connection_closure_is_retryable() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_portal_that_cannot_start_is_transient_but_a_missing_one_is_unavailable() {
+    let dbus = |name: &str| {
+        glib::Error::new(
+            gio::IOErrorEnum::DbusError,
+            &format!("GDBus.Error:org.freedesktop.DBus.Error.{name}: details"),
+        )
+    };
+    for transient in ["NameHasNoOwner", "Spawn.ChildExited", "NoReply"] {
+        assert!(
+            matches!(probe_error(&dbus(transient)), ListenError::Transient(_)),
+            "{transient}"
+        );
+    }
+    for unavailable in ["ServiceUnknown", "UnknownInterface", "InvalidArgs"] {
+        assert!(
+            matches!(probe_error(&dbus(unavailable)), ListenError::Unavailable(_)),
+            "{unavailable}"
+        );
+    }
+    let timeout = glib::Error::new(gio::IOErrorEnum::TimedOut, "timed out");
+    assert!(matches!(probe_error(&timeout), ListenError::Transient(_)));
+}
