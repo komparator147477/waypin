@@ -6,7 +6,7 @@ pkgdesc="A clipboard viewer for Wayland/X11 with GTK3, written in Rust"
 arch=('x86_64')
 url="https://github.com/komparator147477/waypin"
 license=('GPL3')
-depends=('gtk3' 'gdk-pixbuf2' 'wl-clipboard')
+depends=('gtk3' 'gdk-pixbuf2' 'gtk-layer-shell>=0.6' 'wl-clipboard')
 makedepends=('cargo' 'git' 'make')
 install="$pkgname.install"
 optdepends=(
@@ -14,7 +14,7 @@ optdepends=(
   'xdg-desktop-portal: global shortcut on KDE Plasma, GNOME and other portal desktops'
 )
 # Update this immutable source revision when preparing the next package.
-_commit=480ba7d3ca0850710d81eb0f27a07c7f1369ea8f
+_commit=ec60e3558c17abc09d65da9c571b4f70ebb535b9
 source=("$pkgname::git+https://github.com/komparator147477/waypin.git#commit=$_commit")
 sha256sums=('SKIP')
 
