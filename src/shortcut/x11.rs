@@ -24,7 +24,10 @@ pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenEr
         .map_err(|e| ListenError::Unavailable(format!("no X11 display ({e})")))?;
     let root = conn.setup().roots[screen].root;
     let detectable = detectable_repeat(&conn).unwrap_or(false);
-    let mut grabs = grab(&conn, root, trigger, keysym)?;
+    let mut grabs = Grabs::default();
+    let initial = grab_plan(&conn, trigger, keysym)?;
+    update_grabs(&conn, root, trigger, &grabs, &initial)?;
+    grabs = initial;
     listener.active();
 
     let context = glib::MainContext::new();
@@ -40,19 +43,18 @@ pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenEr
                     context.iteration(true);
                 }
                 Some(event) if mapping_changed(&event) => {
-                    // All the grabs on this connection belong to Waypin.
-                    conn.ungrab_key(0, root, ModMask::ANY)
-                        .map_err(disconnected)?
-                        .check()
-                        .map_err(disconnected)?;
-                    grabs = grab(&conn, root, trigger, keysym).map_err(|error| match error {
+                    let next = grab_plan(&conn, trigger, keysym).map_err(|error| match error {
                         ListenError::Unavailable(reason) => ListenError::Failed(reason),
                         other => other,
                     })?;
-                    held = None;
-                    last_release = None;
+                    if next != grabs {
+                        update_grabs(&conn, root, trigger, &grabs, &next)?;
+                        grabs = next;
+                        held = None;
+                        last_release = None;
+                    }
                 }
-                Some(Event::KeyPress(event)) if grabs.contains(&event.detail) => {
+                Some(Event::KeyPress(event)) if grabs.keys.contains(&event.detail) => {
                     let repeated = held == Some(event.detail)
                         || (!detectable && last_release.take() == Some((event.detail, event.time)));
                     if !repeated {
@@ -123,12 +125,25 @@ fn detectable_repeat(conn: &RustConnection) -> Option<bool> {
     Some(u32::from(reply.value & flag) != 0)
 }
 
-fn grab(
-    conn: &RustConnection,
-    root: u32,
-    trigger: &Trigger,
-    keysym: u32,
-) -> Result<Vec<u8>, ListenError> {
+#[derive(Default, PartialEq, Eq)]
+struct Grabs {
+    keys: Vec<u8>,
+    masks: Vec<ModMask>,
+}
+
+impl Grabs {
+    fn bindings(&self) -> impl Iterator<Item = (u8, ModMask)> + '_ {
+        self.keys
+            .iter()
+            .flat_map(|&key| self.masks.iter().map(move |&mask| (key, mask)))
+    }
+
+    fn contains(&self, key: u8, mask: ModMask) -> bool {
+        self.keys.contains(&key) && self.masks.contains(&mask)
+    }
+}
+
+fn grab_plan(conn: &RustConnection, trigger: &Trigger, keysym: u32) -> Result<Grabs, ListenError> {
     let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
     let keyboard = conn
         .get_keyboard_mapping(min, max - min + 1)
@@ -173,34 +188,55 @@ fn grab(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let masks = grab_masks(trigger, &mod_groups)?;
-    for &keycode in &keycodes {
-        for &mask in &masks {
-            let grab = conn
-                .grab_key(true, root, mask, keycode, GrabMode::ASYNC, GrabMode::ASYNC)
-                .map_err(disconnected)?;
-            if let Err(error) = grab.check() {
-                // Dropping this dedicated X connection releases partial grabs.
-                return Err(match &error {
-                    ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => {
-                        ListenError::Failed(format!(
-                            "X11: {} is already taken; set another [shortcut] trigger",
-                            trigger.to_portal_string()
-                        ))
-                    }
-                    ReplyError::X11Error(_) => {
-                        ListenError::Failed(format!("X11 key grab: {error}"))
-                    }
-                    _ => disconnected(error),
-                });
-            }
+    Ok(Grabs {
+        keys: keycodes,
+        masks: grab_masks(trigger, &mod_groups)?,
+    })
+}
+
+fn update_grabs(
+    conn: &RustConnection,
+    root: u32,
+    trigger: &Trigger,
+    previous: &Grabs,
+    next: &Grabs,
+) -> Result<(), ListenError> {
+    // Leave unchanged bindings installed while processing map notifications.
+    // A failed update drops the dedicated connection and all partial grabs.
+    for (keycode, mask) in next
+        .bindings()
+        .filter(|&(key, mask)| !previous.contains(key, mask))
+    {
+        let grab = conn
+            .grab_key(true, root, mask, keycode, GrabMode::ASYNC, GrabMode::ASYNC)
+            .map_err(disconnected)?;
+        if let Err(error) = grab.check() {
+            return Err(match &error {
+                ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => {
+                    ListenError::Failed(format!(
+                        "X11: {} is already taken; set another [shortcut] trigger",
+                        trigger.to_portal_string()
+                    ))
+                }
+                ReplyError::X11Error(_) => ListenError::Failed(format!("X11 key grab: {error}")),
+                _ => disconnected(error),
+            });
         }
+    }
+    for (keycode, mask) in previous
+        .bindings()
+        .filter(|&(key, mask)| !next.contains(key, mask))
+    {
+        conn.ungrab_key(keycode, root, mask)
+            .map_err(disconnected)?
+            .check()
+            .map_err(disconnected)?;
     }
     eprintln!(
         "waypin: listening for the X11 global shortcut {}",
         trigger.to_portal_string()
     );
-    Ok(keycodes)
+    Ok(())
 }
 
 fn grab_masks(trigger: &Trigger, groups: &[Vec<u32>]) -> Result<Vec<ModMask>, ListenError> {
