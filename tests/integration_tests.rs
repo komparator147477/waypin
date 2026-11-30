@@ -181,7 +181,7 @@ fn x11_without_xclip_says_so() {
 /// Wayland session and when xclip is missing.
 #[test]
 fn x11_previews_text_set_by_xclip() {
-    let _display = X11_TEST.lock().unwrap();
+    let _display = X11_TEST.lock().unwrap_or_else(|error| error.into_inner());
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -263,6 +263,11 @@ fn wait_for_line(
 /// Press `keysyms` together through XTEST, then release them.
 #[cfg(feature = "global-shortcuts")]
 fn press_keys(keysyms: &[u32]) {
+    hold_keys(keysyms, std::time::Duration::ZERO);
+}
+
+#[cfg(feature = "global-shortcuts")]
+fn hold_keys(keysyms: &[u32], duration: std::time::Duration) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
     use x11rb::protocol::xtest::ConnectionExt as _;
@@ -292,6 +297,8 @@ fn press_keys(keysyms: &[u32]) {
         conn.xtest_fake_input(KEY_PRESS_EVENT, key, 0, root, 0, 0, 0)
             .unwrap();
     }
+    conn.sync().unwrap();
+    std::thread::sleep(duration);
     for &key in keycodes.iter().rev() {
         conn.xtest_fake_input(KEY_RELEASE_EVENT, key, 0, root, 0, 0, 0)
             .unwrap();
@@ -341,6 +348,52 @@ fn preview_windows(pid: u32, expected: usize) -> Vec<u32> {
     }
 }
 
+#[cfg(feature = "global-shortcuts")]
+fn with_remapped_f12(check: impl FnOnce() -> bool) -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let min = conn.setup().min_keycode;
+    let max = conn.setup().max_keycode;
+    let map = conn
+        .get_keyboard_mapping(min, max - min + 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let count = map.keysyms_per_keycode;
+    let (index, original) = map
+        .keysyms
+        .chunks(usize::from(count))
+        .enumerate()
+        .find(|(_, codes)| codes.contains(&0xffc8)) // F11
+        .unwrap();
+    let keycode = min + index as u8;
+    struct Restore<'a>(
+        &'a x11rb::rust_connection::RustConnection,
+        u8,
+        u8,
+        &'a [u32],
+    );
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0
+                .change_keyboard_mapping(1, self.1, self.2, self.3)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+    let _restore = Restore(&conn, keycode, count, original);
+    let mut new = vec![0; usize::from(count)];
+    new[0] = 0xffc9; // F12 on a new physical key
+    conn.change_keyboard_mapping(1, keycode, count, &new)
+        .unwrap()
+        .check()
+        .unwrap();
+    check()
+}
+
 /// End to end on a real X server (CI: xvfb): the daemon grabs the configured
 /// key on the root window, a press through XTEST makes it read the clipboard,
 /// and a second daemon refuses to start. Skipped without an X display and
@@ -349,7 +402,7 @@ fn preview_windows(pid: u32, expected: usize) -> Vec<u32> {
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn x11_background_daemon_reacts_to_its_shortcut() {
-    let _display = X11_TEST.lock().unwrap();
+    let _display = X11_TEST.lock().unwrap_or_else(|error| error.into_inner());
     use std::process::Stdio;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -380,6 +433,38 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         press_keys(&[0xffe3, 0xffe1, 0xffc9]); // Control_L, Shift_L, F12
         wait_for_line(&rx, "Clipboard does not contain supported", &mut seen)
     };
+
+    let mut repeat_ok = true;
+    let mut mapping_ok = true;
+    let mut conflict_ok = true;
+    if pressed && std::env::var_os("WAYPIN_TEST_XVFB").is_some() {
+        press_keys(&[0xffe5]); // Caps Lock
+        press_keys(&[0xff7f]); // Num Lock
+        hold_keys(
+            &[0xffe3, 0xffe1, 0xffc9],
+            std::time::Duration::from_millis(900),
+        );
+        repeat_ok = wait_for_line(&rx, "Clipboard does not contain supported", &mut seen);
+        press_keys(&[0xff7f]);
+        press_keys(&[0xffe5]);
+        repeat_ok &= !rx
+            .try_iter()
+            .any(|line| line.contains("Clipboard does not contain supported"));
+
+        mapping_ok = with_remapped_f12(|| {
+            if !wait_for_line(&rx, "listening for the X11 global shortcut", &mut seen) {
+                return false;
+            }
+            press_keys(&[0xffe3, 0xffe1, 0xffc9]);
+            wait_for_line(&rx, "Clipboard does not contain supported", &mut seen)
+        });
+        mapping_ok &= wait_for_line(&rx, "listening for the X11 global shortcut", &mut seen);
+
+        let (mut conflict, _dirs) = background_command("[shortcut]\ntrigger=CTRL+SHIFT+F12\n");
+        let conflict = conflict.env("DISPLAY", &display).output().unwrap();
+        conflict_ok = conflict.status.code() == Some(1)
+            && String::from_utf8_lossy(&conflict.stderr).contains("is already taken");
+    }
 
     let (mut second, _second_dirs) = background_command("");
     let second = second
@@ -432,6 +517,15 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
     assert!(shutdown_ok, "daemon did not shut down cleanly");
     assert!(listening, "daemon never grabbed the key; stderr: {seen:?}");
     assert!(pressed, "daemon ignored the key press; stderr: {seen:?}");
+    assert!(
+        repeat_ok,
+        "lock modifiers or auto-repeat suppression failed: {seen:?}"
+    );
+    assert!(
+        mapping_ok,
+        "daemon did not refresh its keyboard mapping: {seen:?}"
+    );
+    assert!(conflict_ok, "a shortcut conflict was not reported");
     assert!(
         independent_windows,
         "Escape did not close just the focused preview"
