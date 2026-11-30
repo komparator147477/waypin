@@ -82,7 +82,7 @@ pub fn read() -> Result<ClipboardContent, ReadError> {
                 // before accepting bytes from a separate subprocess.
                 let current = formats(backend)?;
                 if current == first {
-                    decode(data, first)
+                    decode(data, first, attempt == 1)
                 } else {
                     changed = Some(current);
                     Err(ReadError::Changed)
@@ -143,24 +143,43 @@ fn formats(backend: ClipboardBackend) -> Result<Format, ReadError> {
     }
 }
 
-fn decode(data: Vec<u8>, format: Format) -> Result<ClipboardContent, ReadError> {
+/// Decodes clipboard bytes. Text is shown even when it carries control
+/// characters or is not valid UTF-8: only data that looks binary (invalid
+/// UTF-8 with NUL bytes) is rejected. Invalid UTF-8 is retried once before
+/// `last_attempt` falls back to lossy decoding, in case the owner changed.
+fn decode(
+    data: Vec<u8>,
+    format: Format,
+    last_attempt: bool,
+) -> Result<ClipboardContent, ReadError> {
     if data.is_empty() {
         return Err(ReadError::Empty);
     }
     match format {
         Format::Text(mime) => {
-            // X11 STRING is ISO-8859-1. Other text targets must identify
-            // UTF-8 and contain no embedded binary control data.
+            // X11 STRING is ISO-8859-1. Other text targets are expected to be UTF-8.
             let text = if mime == "STRING" {
                 data.into_iter().map(char::from).collect()
             } else {
-                String::from_utf8(data).map_err(|_| ReadError::InvalidText)?
+                match String::from_utf8(data) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let bytes = error.into_bytes();
+                        if !last_attempt || bytes.contains(&0) {
+                            return Err(ReadError::InvalidText);
+                        }
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                }
             };
-            if text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-            {
-                return Err(ReadError::InvalidText);
+            // GTK text views cannot hold NUL; some apps terminate selections with one.
+            let text = if text.contains('\0') {
+                text.replace('\0', "")
+            } else {
+                text
+            };
+            if text.is_empty() {
+                return Err(ReadError::Empty);
             }
             Ok(ClipboardContent::Text(text))
         }
@@ -179,17 +198,45 @@ fn decode(data: Vec<u8>, format: Format) -> Result<ClipboardContent, ReadError> 
 mod tests {
     use super::*;
 
+    fn text(data: &[u8], mime: &'static str, last_attempt: bool) -> Result<String, ReadError> {
+        match decode(data.to_vec(), Format::Text(mime), last_attempt)? {
+            ClipboardContent::Text(text) => Ok(text),
+            ClipboardContent::Image(..) => unreachable!(),
+        }
+    }
+
     #[test]
-    fn legacy_string_preserves_latin1_and_rejects_controls() {
-        assert!(
-            matches!(decode(b"caf\xe9".to_vec(), Format::Text("STRING")), Ok(ClipboardContent::Text(text)) if text == "café")
+    fn legacy_string_preserves_latin1() {
+        assert_eq!(text(b"caf\xe9", "STRING", false).unwrap(), "café");
+        assert_eq!(text(b"a\x00\xff", "STRING", false).unwrap(), "aÿ");
+    }
+
+    #[test]
+    fn control_characters_are_shown_and_nul_is_dropped() {
+        assert_eq!(text(b"a\x0cb", "text/plain", false).unwrap(), "a\u{c}b");
+        assert_eq!(
+            text(b"x \x1b[31mred\x1b[0m", "UTF8_STRING", false).unwrap(),
+            "x \u{1b}[31mred\u{1b}[0m"
+        );
+        assert_eq!(
+            text(b"ends with nul\x00", "text/plain", false).unwrap(),
+            "ends with nul"
         );
         assert!(matches!(
-            decode(vec![0, 0xff], Format::Text("STRING")),
+            text(b"\x00", "text/plain", true),
+            Err(ReadError::Empty)
+        ));
+    }
+
+    #[test]
+    fn invalid_utf8_is_retried_then_shown_unless_binary() {
+        assert!(matches!(
+            text(b"caf\xe9", "text/plain", false),
             Err(ReadError::InvalidText)
         ));
+        assert_eq!(text(b"caf\xe9", "text/plain", true).unwrap(), "caf\u{fffd}");
         assert!(matches!(
-            decode(vec![0xff], Format::Text("UTF8_STRING")),
+            text(b"\xff\x00", "UTF8_STRING", true),
             Err(ReadError::InvalidText)
         ));
     }
