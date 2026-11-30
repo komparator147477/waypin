@@ -12,6 +12,11 @@ use waypin_lib::Config;
 
 use crate::{instance, preview, shortcut, worker::ClipboardWorker};
 
+/// Exit status for errors a restart cannot fix, such as a shortcut taken by
+/// another client. systemd skips restarts for it (RestartPreventExitStatus).
+/// Other failures exit 1 and are restarted.
+pub const EXIT_PERMANENT: u8 = 2;
+
 pub fn run() -> u8 {
     let config = Config::load();
     if !config.shortcut_enabled {
@@ -65,8 +70,9 @@ pub fn run() -> u8 {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 shortcut::supervise(on_pressed, &trigger, &listener_stop)
             }));
-            let event = outcome
-                .unwrap_or_else(|_| shortcut::Ended::Failed("shortcut listener panicked".into()));
+            let event = outcome.unwrap_or_else(|_| {
+                shortcut::Ended::Retryable("shortcut listener panicked".into())
+            });
             let _ = sender.send(event);
             drop(finished);
         }) {
@@ -134,6 +140,10 @@ pub fn run() -> u8 {
                     eprintln!("waypin: shortcut registration was cancelled")
                 }
                 shortcut::Ended::Failed(error) => {
+                    eprintln!("waypin: background shortcut listener failed: {error}");
+                    exit_code.set(EXIT_PERMANENT);
+                }
+                shortcut::Ended::Retryable(error) => {
                     eprintln!("waypin: background shortcut listener failed: {error}");
                     exit_code.set(1);
                 }

@@ -25,7 +25,11 @@ pub enum ListenError {
 
 pub enum Ended {
     Unavailable(String),
+    /// A permanent error: retrying cannot help.
     Failed(String),
+    /// A failure a restart may fix, such as transient errors that outlasted
+    /// every reconnection attempt.
+    Retryable(String),
     Cancelled,
     Stopped,
 }
@@ -110,7 +114,7 @@ fn supervise_with(
             attempt = 0;
         }
         if attempt == MAX_RETRIES {
-            return Ended::Failed(format!("{reason}; reconnection attempts exhausted"));
+            return Ended::Retryable(format!("{reason}; reconnection attempts exhausted"));
         }
         let backoff = Duration::from_millis(250 << attempt.min(5));
         eprintln!("waypin: shortcut connection failed ({reason}); reconnecting in {backoff:?}");
@@ -238,7 +242,7 @@ mod tests {
             |_| Err(ListenError::Transient("disconnected".into())),
             |d| delays.push(d),
         );
-        assert!(matches!(outcome, Ended::Failed(_)));
+        assert!(matches!(outcome, Ended::Retryable(_)));
         assert_eq!(delays.len(), 8);
         assert_eq!(delays[7], Duration::from_secs(8));
     }

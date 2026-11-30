@@ -2,19 +2,22 @@
 Description=Waypin clipboard preview (global shortcut daemon)
 Documentation=https://github.com/komparator147477/waypin
 PartOf=graphical-session.target
-After=graphical-session-pre.target
+After=graphical-session.target
 
 # For sessions without XDG autostart (e.g. Hyprland started without uwsm but
 # with graphical-session.target). Where XDG autostart runs too, the second
 # instance sees the lock and exits. Sessions without any global-shortcut
-# support make the daemon exit 0. The daemon handles transient reconnects.
+# support make the daemon exit 0. The daemon retries transient errors itself
+# for about 30 s; if they persist it exits 1 and systemd starts it again.
+# Permanent errors (such as a shortcut taken by another client) exit 2.
 
 [Service]
 Type=simple
 # Bare name: systemd finds it in /usr/bin or /usr/local/bin.
 ExecStart=waypin --background
-Restart=on-abnormal
+Restart=on-failure
 RestartSec=3
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=graphical-session.target
