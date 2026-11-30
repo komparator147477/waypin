@@ -4,6 +4,8 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+static X11_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A directory with a mock `program` that runs `script`.
 fn mock_program(program: &str, script: &str) -> TempDir {
     let temp_dir = tempfile::tempdir().expect("failed to create temporary directory");
@@ -132,6 +134,16 @@ fn unsupported_clipboard_is_reported_without_initializing_gtk() {
 }
 
 #[test]
+fn invalid_image_does_not_keep_a_one_shot_process_alive() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'image/png\\n'; else printf bad; fi\n",
+    );
+    let output = waypin_command(&tools).output().expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid image data"));
+}
+
+#[test]
 fn x11_reads_targets_with_xclip() {
     // The mock only answers a TARGETS request on the CLIPBOARD selection.
     let mock_bin_dir = mock_program(
@@ -169,6 +181,7 @@ fn x11_without_xclip_says_so() {
 /// Wayland session and when xclip is missing.
 #[test]
 fn x11_previews_text_set_by_xclip() {
+    let _display = X11_TEST.lock().unwrap();
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -286,6 +299,48 @@ fn press_keys(keysyms: &[u32]) {
     conn.sync().unwrap();
 }
 
+#[cfg(feature = "global-shortcuts")]
+fn preview_windows(pid: u32, expected: usize) -> Vec<u32> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let atom = conn
+        .intern_atom(false, b"_NET_WM_PID")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let windows: Vec<_> = conn
+            .query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .filter(|&window| {
+                conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| reply.value32()?.next())
+                    == Some(pid)
+            })
+            .filter(|&window| {
+                conn.get_property(false, window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 64)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|reply| reply.value.starts_with(b"Clipboard Text"))
+            })
+            .collect();
+        if windows.len() == expected || std::time::Instant::now() >= deadline {
+            return windows;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// End to end on a real X server (CI: xvfb): the daemon grabs the configured
 /// key on the root window, a press through XTEST makes it read the clipboard,
 /// and a second daemon refuses to start. Skipped without an X display and
@@ -294,6 +349,7 @@ fn press_keys(keysyms: &[u32]) {
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn x11_background_daemon_reacts_to_its_shortcut() {
+    let _display = X11_TEST.lock().unwrap();
     use std::process::Stdio;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -333,10 +389,38 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         .output()
         .expect("failed to run a second daemon");
 
+    let mut independent_windows = false;
+    if pressed {
+        use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+        fs::write(mock_bin_dir.path().join("xclip"),
+            "#!/bin/sh\ncase \"$*\" in *TARGETS*) printf 'UTF8_STRING\\n';; *) printf 'preview';; esac\n",
+        ).unwrap();
+        press_keys(&[0xffe3, 0xffe1, 0xffc9]);
+        let first = preview_windows(daemon.id(), 1);
+        if first.len() == 1 {
+            press_keys(&[0xffe3, 0xffe1, 0xffc9]);
+            let second = preview_windows(daemon.id(), 2);
+            if second.len() == 2 {
+                let (conn, _) = x11rb::connect(None).unwrap();
+                conn.set_input_focus(InputFocus::POINTER_ROOT, first[0], 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                press_keys(&[0xff1b]); // Escape
+                let remaining = preview_windows(daemon.id(), 1);
+                independent_windows = remaining.len() == 1 && remaining[0] != first[0];
+            }
+        }
+    }
+
     let _ = daemon.kill();
     let _ = daemon.wait();
     assert!(listening, "daemon never grabbed the key; stderr: {seen:?}");
     assert!(pressed, "daemon ignored the key press; stderr: {seen:?}");
+    assert!(
+        independent_windows,
+        "Escape did not close just the focused preview"
+    );
     let second_stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(second.status.code(), Some(0), "stderr: {second_stderr}");
     assert!(
