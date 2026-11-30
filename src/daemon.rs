@@ -26,14 +26,20 @@ pub fn run() -> u8 {
         waypin_lib::Trigger::parse(waypin_lib::DEFAULT_TRIGGER).expect("valid default trigger")
     });
     let _lock = match instance::lock_current_session() {
-        Ok(Some(lock)) => lock,
+        Ok(Some(lock)) => Some(lock),
         Ok(None) => {
             eprintln!("waypin: the background daemon is already running.");
             return 0;
         }
+        // Sessions started without pam_systemd/elogind may lack a private
+        // XDG_RUNTIME_DIR. The shortcut still works; only duplicate
+        // detection is lost, as with the earlier best-effort lock.
         Err(error) => {
-            eprintln!("waypin: could not acquire the session lock: {error}");
-            return 1;
+            eprintln!(
+                "waypin: could not acquire the session lock ({error}); \
+                 continuing without duplicate-instance detection"
+            );
+            None
         }
     };
 

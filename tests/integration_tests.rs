@@ -115,16 +115,20 @@ fn background_mode_can_be_disabled_in_the_config() {
 
 #[cfg(feature = "global-shortcuts")]
 #[test]
-fn background_mode_reports_lock_failure() {
+fn background_mode_continues_after_lock_failure() {
     let (mut command, directories) = background_command("");
     let output = command
         .env("XDG_RUNTIME_DIR", directories[0].path().join("missing"))
         .output()
         .expect("run waypin");
-    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // The lock is best effort: the daemon goes on to look for a shortcut
+    // backend, and this test environment offers none.
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("could not acquire the session lock"),
+        stderr.contains("could not acquire the session lock")
+            && stderr.contains("continuing without duplicate-instance detection")
+            && stderr.contains("no global shortcut"),
         "{stderr}"
     );
 }
