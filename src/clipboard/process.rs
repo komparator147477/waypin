@@ -149,7 +149,9 @@ fn run<T>(
             eprintln!("waypin: could not reap clipboard utility: {error}");
         }
     }
-    if cancel.is_cancelled() {
+    // A command that finished in the same iteration as the deadline
+    // succeeded; only a failure caused by the cancellation is a timeout.
+    if result.is_err() && cancel.is_cancelled() {
         Err(CommandError::Timeout)
     } else {
         result
