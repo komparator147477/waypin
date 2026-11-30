@@ -16,6 +16,10 @@ use x11rb::rust_connection::RustConnection;
 use super::{socket_source, wake_on_cancel, ListenError, Listener};
 use waypin_lib::Trigger;
 
+/// Auto-repeat presses arrive well within this gap (X11 defaults: 660 ms
+/// delay, 25 Hz); a later press of a still-"held" key is a new press.
+const REPEAT_GAP_MS: u32 = 2_000;
+
 pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenError> {
     let keysym = trigger.keysym().ok_or_else(|| {
         ListenError::Unavailable(format!("X11: unsupported key {:?}", trigger.key))
@@ -34,7 +38,10 @@ pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenEr
     let _cancel = wake_on_cancel(listener.stop, &context);
     let events = socket_source(conn.stream().as_raw_fd());
     events.attach(Some(&context));
-    let mut held = None;
+    // The held trigger key and the time of its latest press. Another client
+    // (a screen locker, a menu) can take the keyboard and receive the
+    // release; a press long after the previous one is then a new press.
+    let mut held: Option<(u8, u32)> = None;
     let mut last_release = None;
     let result = (|| {
         while !listener.stop.is_cancelled() {
@@ -55,14 +62,18 @@ pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenEr
                     }
                 }
                 Some(Event::KeyPress(event)) if grabs.keys.contains(&event.detail) => {
-                    let repeated = held == Some(event.detail)
-                        || (!detectable && last_release.take() == Some((event.detail, event.time)));
+                    let repeated = held.is_some_and(|(key, time)| {
+                        key == event.detail && event.time.wrapping_sub(time) < REPEAT_GAP_MS
+                    }) || (!detectable
+                        && last_release.take() == Some((event.detail, event.time)));
                     if !repeated {
                         (listener.on_pressed)();
                     }
-                    held = Some(event.detail);
+                    held = Some((event.detail, event.time));
                 }
-                Some(Event::KeyRelease(event)) if held == Some(event.detail) => {
+                Some(Event::KeyRelease(event))
+                    if held.is_some_and(|(key, _)| key == event.detail) =>
+                {
                     held = None;
                     last_release = Some((event.detail, event.time));
                 }
