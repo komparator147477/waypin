@@ -19,10 +19,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gtk::gio;
+use gtk::gio::{self, prelude::*};
 use gtk::glib::{self, variant::ObjectPath, ToVariant, Variant};
 
-use super::{ListenError, OnPressed};
+use super::{wake_on_cancel, ListenError, Listener};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -32,12 +32,13 @@ const SHORTCUT_ID: &str = "toggle";
 
 /// Block, calling `on_pressed` on every activation. `Unavailable` when there's
 /// no session bus or no portal backend implementing GlobalShortcuts.
-pub fn listen(on_pressed: OnPressed, trigger: &str) -> Result<(), ListenError> {
+pub fn listen(listener: &Listener<'_>, trigger: &str) -> Result<(), ListenError> {
     // Signal callbacks run on the thread-default context of the subscriber,
     // so this thread gets its own context and iterates it.
     let context = glib::MainContext::new();
+    let _cancel = wake_on_cancel(listener.stop, &context);
     context
-        .with_thread_default(|| Session::open()?.run(&context, on_pressed, trigger))
+        .with_thread_default(|| Session::open(listener.stop)?.run(&context, listener, trigger))
         .map_err(|e| ListenError::Failed(format!("main context: {e}")))?
 }
 
@@ -48,17 +49,22 @@ struct Session {
     bus: gio::DBusConnection,
     /// `:1.42` → `1_42`, the sender part of request object paths.
     sender: String,
+    stop: gio::Cancellable,
 }
 
 impl Session {
-    fn open() -> Result<Self, ListenError> {
-        let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+    fn open(stop: &gio::Cancellable) -> Result<Self, ListenError> {
+        let bus = gio::bus_get_sync(gio::BusType::Session, Some(stop))
             .map_err(|e| ListenError::Unavailable(format!("no D-Bus session bus ({e})")))?;
         let sender = bus
             .unique_name()
             .map(|n| n.trim_start_matches(':').replace('.', "_"))
             .ok_or_else(|| ListenError::Failed("D-Bus connection has no unique name".into()))?;
-        let session = Self { bus, sender };
+        let session = Self {
+            bus,
+            sender,
+            stop: stop.clone(),
+        };
         let version = session
             .call(
                 "org.freedesktop.DBus.Properties",
@@ -88,7 +94,7 @@ impl Session {
             None,
             gio::DBusCallFlags::NONE,
             -1,
-            None::<&gio::Cancellable>,
+            Some(&self.stop),
         )
     }
 
@@ -121,16 +127,14 @@ impl Session {
             return Err(ListenError::Failed(format!("{method}: {e}")));
         }
         // No timeout: KDE's BindShortcuts waits for the user's confirmation.
-        while response.borrow().is_none() {
+        while !self.stop.is_cancelled() && response.borrow().is_none() {
             context.iteration(true);
         }
         self.bus.signal_unsubscribe(subscription);
-        let (code, results) = response.take().expect("loop ends with a response");
+        let (code, results) = response.take().ok_or(ListenError::Cancelled)?;
         match code {
             0 => Ok(results),
-            1 => Err(ListenError::Failed(format!(
-                "{method}: cancelled by the user"
-            ))),
+            1 => Err(ListenError::Cancelled),
             _ => Err(ListenError::Failed(format!(
                 "{method}: failed (code {code})"
             ))),
@@ -140,7 +144,7 @@ impl Session {
     fn run(
         self,
         context: &glib::MainContext,
-        on_pressed: OnPressed,
+        listener: &Listener<'_>,
         trigger: &str,
     ) -> Result<(), ListenError> {
         // Tell the portal who we are (xdg-desktop-portal ≥ 1.19). Failing here
@@ -199,6 +203,7 @@ impl Session {
             move |_, _, _, _, _, _| closed_in_cb.set(true),
         );
         let session_for_cb = session_path.clone();
+        let on_pressed = listener.on_pressed.clone();
         let _activated_subscription = self.bus.signal_subscribe(
             Some(PORTAL),
             Some(GLOBAL_SHORTCUTS),
@@ -216,10 +221,11 @@ impl Session {
                 }
             },
         );
-        while !closed.get() {
+        listener.active();
+        while !self.stop.is_cancelled() && !closed.get() {
             context.iteration(true);
         }
-        Err(ListenError::Failed(
+        Err(ListenError::Transient(
             "the portal closed the shortcut session".into(),
         ))
     }

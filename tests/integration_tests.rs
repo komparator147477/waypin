@@ -413,8 +413,23 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         }
     }
 
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    let shutdown = Command::new("/bin/kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let shutdown_ok = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break shutdown.success() && status.success();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(shutdown_ok, "daemon did not shut down cleanly");
     assert!(listening, "daemon never grabbed the key; stderr: {seen:?}");
     assert!(pressed, "daemon ignored the key press; stderr: {seen:?}");
     assert!(

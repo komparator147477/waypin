@@ -5,10 +5,13 @@
 //! (which Hyprland doesn't depend on). The user binds it in `hyprland.lua` with
 //! `hl.dsp.global("waypin:toggle")`; the protocol can't choose a key itself.
 //!
-//! Owns its own `wayland_client::Connection`, independent from GDK's, and parks
-//! in `EventQueue::blocking_dispatch()` — no wakeups between shortcut events.
+//! Its independent Wayland connection is watched without polling.
 
-use super::{ListenError, OnPressed};
+use std::os::fd::{AsFd, AsRawFd};
+
+use super::{socket_source, wake_on_cancel, ListenError, Listener, OnPressed};
+use gtk::gio::prelude::*;
+use gtk::glib;
 use wayland_client::{
     globals::{registry_queue_init, GlobalListContents},
     protocol::wl_registry,
@@ -92,7 +95,7 @@ impl Dispatch<HyprlandGlobalShortcutV1, ()> for ListenerState {
 
 /// Block, calling `on_pressed` on every press. `Unavailable` when there is no
 /// Wayland display or the compositor isn't Hyprland.
-pub fn listen(on_pressed: OnPressed) -> Result<(), ListenError> {
+pub fn listen(listener: &Listener<'_>) -> Result<(), ListenError> {
     let conn = Connection::connect_to_env()
         .map_err(|e| ListenError::Unavailable(format!("no Wayland display ({e})")))?;
 
@@ -114,10 +117,37 @@ pub fn listen(on_pressed: OnPressed) -> Result<(), ListenError> {
     );
     eprintln!("waypin: listening for the Hyprland global shortcut waypin:toggle");
 
-    let mut state = ListenerState { on_pressed };
-    loop {
-        queue
-            .blocking_dispatch(&mut state)
-            .map_err(|e| ListenError::Failed(format!("Wayland event dispatch failed: {e}")))?;
-    }
+    listener.active();
+    let mut state = ListenerState {
+        on_pressed: listener.on_pressed.clone(),
+    };
+    let context = glib::MainContext::new();
+    let _cancel = wake_on_cancel(listener.stop, &context);
+    let source = socket_source(conn.as_fd().as_raw_fd());
+    source.attach(Some(&context));
+    let result = (|| {
+        while !listener.stop.is_cancelled() {
+            queue
+                .dispatch_pending(&mut state)
+                .map_err(|e| ListenError::Transient(format!("Wayland dispatch: {e}")))?;
+            queue
+                .flush()
+                .map_err(|e| ListenError::Transient(format!("Wayland flush: {e}")))?;
+            if let Some(guard) = queue.prepare_read() {
+                context.iteration(true);
+                if listener.stop.is_cancelled() {
+                    break;
+                }
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_backend::client::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(ListenError::Transient(format!("Wayland read: {e}"))),
+                }
+            }
+        }
+        Ok(())
+    })();
+    source.destroy();
+    result
 }

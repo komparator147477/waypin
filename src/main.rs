@@ -462,11 +462,6 @@ fn run_background() -> i32 {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    enum BackgroundEvent {
-        NoBackend(String),
-        Failed(String),
-    }
-
     let config = Config::load();
     if !config.shortcut_enabled {
         eprintln!("waypin: the global shortcut is disabled ([shortcut] enabled=false).");
@@ -496,37 +491,49 @@ fn run_background() -> i32 {
     let shortcut_worker = worker.clone();
     #[allow(deprecated)]
     let (sender, receiver) = glib::MainContext::channel(glib::Priority::DEFAULT);
-    std::thread::Builder::new()
+    let stop = gtk::gio::Cancellable::new();
+    let listener_stop = stop.clone();
+    let shortcut_thread = match std::thread::Builder::new()
         .name("waypin-shortcut".into())
         .spawn(move || {
             let on_pressed: shortcut::OnPressed = Arc::new(move || shortcut_worker.read());
-            let event = match shortcut::listen(on_pressed, &trigger) {
-                Ok(()) => return,
-                Err(shortcut::ListenError::Unavailable(r)) => BackgroundEvent::NoBackend(r),
-                Err(shortcut::ListenError::Failed(e)) => BackgroundEvent::Failed(e),
-            };
-            let _ = sender.send(event);
-        })
-        .expect("spawn shortcut listener thread");
+            let _ = sender.send(shortcut::supervise(on_pressed, &trigger, &listener_stop));
+        }) {
+        Ok(thread) => thread,
+        Err(error) => {
+            eprintln!("waypin: could not start shortcut listener: {error}");
+            worker.stop(clipboard_thread);
+            return 1;
+        }
+    };
 
     // GTK is initialized on the first press that finds something to show, so
     // the idle daemon stays small. Closing previews never ends the daemon.
     let app: Rc<RefCell<Option<Application>>> = Rc::default();
     let exit_code = Rc::new(std::cell::Cell::new(0));
     let main_loop = gtk::glib::MainLoop::new(None, false);
-    let main_loop_for_receiver = main_loop.clone();
-    let exit_code_for_receiver = exit_code.clone();
+    let listener_ended = Rc::new(Cell::new(false));
+    let preview_app = app.clone();
+    let preview_loop = main_loop.clone();
+    let preview_ended = listener_ended.clone();
     let preview_worker = worker.clone();
     let image_bytes = Rc::default();
     let clipboard_source = clipboard_results.attach(None, move |content| {
         if let Some(content) = content {
-            let mut app_ref = app.borrow_mut();
+            let mut app_ref = preview_app.borrow_mut();
             let app = app_ref.get_or_insert_with(|| {
                 init_gtk(&config);
                 let app = Application::new(None, Default::default());
                 if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
                     eprintln!("waypin: GTK application: {e}");
                 }
+                let main_loop = preview_loop.clone();
+                let ended = preview_ended.clone();
+                app.connect_window_removed(move |app, _| {
+                    if ended.get() && app.windows().is_empty() {
+                        main_loop.quit();
+                    }
+                });
                 app
             });
             show_clipboard_content(app, &content, &config, &preview_worker, &image_bytes);
@@ -534,26 +541,59 @@ fn run_background() -> i32 {
         preview_worker.read_finished();
         glib::ControlFlow::Continue
     });
-    receiver.attach(None, move |event| {
-        match event {
-            BackgroundEvent::NoBackend(reasons) => {
-                eprintln!(
+    let shortcut_source = receiver.attach(None, {
+        let main_loop = main_loop.clone();
+        let exit_code = exit_code.clone();
+        move |event| {
+            match event {
+                shortcut::Ended::Unavailable(reasons) => eprintln!(
                     "waypin: this session offers no global shortcut ({reasons}).\n\
                      Bind the command `waypin` to a key in your system settings instead."
-                );
+                ),
+                shortcut::Ended::Cancelled => {
+                    eprintln!("waypin: shortcut registration was cancelled")
+                }
+                shortcut::Ended::Failed(error) => {
+                    eprintln!("waypin: background shortcut listener failed: {error}");
+                    exit_code.set(1);
+                }
+                shortcut::Ended::Stopped => {}
             }
-            BackgroundEvent::Failed(error) => {
-                eprintln!("waypin: background shortcut listener failed: {error}");
-                exit_code_for_receiver.set(1);
+            listener_ended.set(true);
+            if app
+                .borrow()
+                .as_ref()
+                .is_none_or(|app| app.windows().is_empty())
+            {
+                main_loop.quit();
             }
+            glib::ControlFlow::Break
         }
-        main_loop_for_receiver.quit();
-        gtk::glib::ControlFlow::Break
     });
 
+    // SIGINT and SIGTERM are delivered on the main context.
+    let signals = [2, 15].map(|signal| {
+        let main_loop = main_loop.clone();
+        glib::unix_signal_add_local(signal, move || {
+            main_loop.quit();
+            glib::ControlFlow::Continue
+        })
+    });
     main_loop.run();
+    use gtk::gio::prelude::CancellableExt;
+    stop.cancel();
+    for signal in signals {
+        signal.remove();
+    }
+    if let Some(source) = glib::MainContext::default().find_source_by_id(&shortcut_source) {
+        source.destroy();
+    }
     clipboard_source.remove();
     worker.stop(clipboard_thread);
+    if shortcut_thread.join().is_err() {
+        eprintln!("waypin: shortcut listener panicked");
+        exit_code.set(1);
+    }
     exit_code.get()
 }
 

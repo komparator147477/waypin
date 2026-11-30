@@ -1,15 +1,19 @@
 //! Global shortcut on X11 with a passive key grab on the root window. Works
 //! under any X11 window manager; the key comes from the config's trigger.
 
+use std::os::fd::AsRawFd;
+
+use gtk::gio::prelude::*;
+use gtk::glib;
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
 use x11rb::protocol::Event;
 
-use super::{ListenError, OnPressed};
+use super::{socket_source, wake_on_cancel, ListenError, Listener};
 use waypin_lib::Trigger;
 
-pub fn listen(on_pressed: OnPressed, trigger: &Trigger) -> Result<(), ListenError> {
+pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenError> {
     let keysym = trigger.keysym().ok_or_else(|| {
         ListenError::Unavailable(format!(
             "key {:?} is not supported for X11 grabs",
@@ -18,7 +22,7 @@ pub fn listen(on_pressed: OnPressed, trigger: &Trigger) -> Result<(), ListenErro
     })?;
     let (conn, screen) = x11rb::connect(None)
         .map_err(|e| ListenError::Unavailable(format!("no X11 display ({e})")))?;
-    let failed = |e: &dyn std::fmt::Display| ListenError::Failed(format!("X11: {e}"));
+    let failed = |e: &dyn std::fmt::Display| ListenError::Transient(format!("X11: {e}"));
     let root = conn.setup().roots[screen].root;
 
     let min = conn.setup().min_keycode;
@@ -94,18 +98,31 @@ pub fn listen(on_pressed: OnPressed, trigger: &Trigger) -> Result<(), ListenErro
 
     // Holding the key auto-repeats as release+press pairs with one timestamp;
     // only a press that doesn't follow its release at the same time counts.
-    let mut last_release = None;
-    loop {
-        match conn.wait_for_event().map_err(|e| failed(&e))? {
-            Event::KeyPress(press) if press.detail == keycode => {
-                if last_release != Some(press.time) {
-                    on_pressed();
+    listener.active();
+    let context = glib::MainContext::new();
+    let _cancel = wake_on_cancel(listener.stop, &context);
+    let events = socket_source(conn.stream().as_raw_fd());
+    events.attach(Some(&context));
+    let result = (|| {
+        let mut last_release = None;
+        while !listener.stop.is_cancelled() {
+            match conn.poll_for_event().map_err(|e| failed(&e))? {
+                None => {
+                    context.iteration(true);
                 }
+                Some(Event::KeyPress(press)) if press.detail == keycode => {
+                    if last_release != Some(press.time) {
+                        (listener.on_pressed)();
+                    }
+                }
+                Some(Event::KeyRelease(release)) if release.detail == keycode => {
+                    last_release = Some(release.time);
+                }
+                _ => {}
             }
-            Event::KeyRelease(release) if release.detail == keycode => {
-                last_release = Some(release.time);
-            }
-            _ => {}
         }
-    }
+        Ok(())
+    })();
+    events.destroy();
+    result
 }
