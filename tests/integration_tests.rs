@@ -537,3 +537,50 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         "unexpected stderr: {second_stderr}"
     );
 }
+
+#[test]
+fn a_new_file_list_is_filtered_after_reading_text() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then\n\
+         if [ -e \"$STATE\" ]; then printf 'text/uri-list\\ntext/plain\\n'; else printf 'text/plain\\n'; fi\n\
+         else [ \"$*\" = '--no-newline --type text/plain' ] || exit 1; : > \"$STATE\"; printf old; fi\n",
+    );
+    let output = waypin_command(&tools)
+        .env("STATE", tools.path().join("state"))
+        .output()
+        .expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Clipboard contains a file list"));
+}
+
+#[test]
+fn inconsistent_utf8_target_retries_once_and_rejects_binary() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'UTF8_STRING\\ntext/plain\\n';\n\
+         else [ \"$*\" = '--no-newline --type UTF8_STRING' ] || exit 1; printf x >> \"$STATE\"; printf '\\377\\000'; fi\n",
+    );
+    let state = tools.path().join("attempts");
+    let output = waypin_command(&tools)
+        .env("STATE", &state)
+        .output()
+        .expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not match the offered text format")
+    );
+    assert_eq!(fs::read(state).unwrap(), b"xx");
+}
+
+#[test]
+fn wayland_preserves_clipboard_ownership() {
+    if std::env::var_os("WAYPIN_TEST_WAYLAND").is_none() {
+        eprintln!("skipping Wayland clipboard test without an isolated Wayland compositor");
+        return;
+    }
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+    waypin_lib::copy_text_to_clipboard("hello from Wayland").unwrap();
+    assert!(matches!(
+        waypin_lib::clipboard::read(),
+        Ok(waypin_lib::clipboard::ClipboardContent::Text(text)) if text == "hello from Wayland"
+    ));
+}

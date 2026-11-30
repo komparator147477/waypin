@@ -70,8 +70,12 @@ fn read_with_timeout(
                     if chunk.len() > limit - data.len() {
                         return Err(CommandError::TooLarge(limit));
                     }
-                    data.try_reserve(chunk.len())
-                        .map_err(|_| CommandError::Allocation)?;
+                    let needed = data.len() + chunk.len();
+                    if needed > data.capacity() {
+                        let target = data.capacity().saturating_mul(2).max(needed).min(limit);
+                        data.try_reserve_exact(target - data.len())
+                            .map_err(|_| CommandError::Allocation)?;
+                    }
                     data.extend_from_slice(&chunk);
                 }
             })

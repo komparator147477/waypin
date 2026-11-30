@@ -46,6 +46,11 @@ open, with a combined 128 MiB budget for retained image data. These limits
 allow typical screenshots up to 5K while bounding memory and keeping large
 text selections from slowing down the editor.
 
+Waypin supports plain text and PNG, JPEG, and GIF images. It ignores file
+lists. If the clipboard changes during a read, Waypin can retry once when
+it detects a format change or inconsistent data. A new clipboard item that
+offers the same format may be indistinguishable from the old one.
+
 ## Setup
 
 **KDE Plasma, GNOME, Xfce and other desktops:** install and log in again.

@@ -303,7 +303,7 @@ impl ClipboardBackend {
     /// Command that prints the clipboard content as `mime_type`, or as text.
     pub fn read_args(self, mime_type: Option<&str>) -> Vec<&str> {
         match (self, mime_type) {
-            (Self::Wayland, Some(mime)) => vec!["wl-paste", "--type", mime],
+            (Self::Wayland, Some(mime)) => vec!["wl-paste", "--no-newline", "--type", mime],
             (Self::Wayland, None) => vec!["wl-paste", "--no-newline"],
             (Self::X11, Some(mime)) => vec!["xclip", "-selection", "clipboard", "-t", mime, "-o"],
             (Self::X11, None) => vec!["xclip", "-selection", "clipboard", "-o"],
@@ -330,14 +330,8 @@ pub fn has_mime_type(types: &str, mime: &str) -> bool {
 }
 
 pub fn detect_clipboard_content_type(types: &str) -> ClipboardContentType {
-    let is_image = has_mime_type(types, "image/png")
-        || has_mime_type(types, "image/jpeg")
-        || has_mime_type(types, "image/gif");
-    let is_text = has_mime_type(types, "text/plain")
-        || has_mime_type(types, "text/plain;charset=utf-8")
-        || has_mime_type(types, "UTF8_STRING")
-        || has_mime_type(types, "TEXT")
-        || has_mime_type(types, "STRING");
+    let is_image = get_image_format_from_types(types).is_some();
+    let is_text = get_text_format_from_types(types).is_some();
     let is_file = has_mime_type(types, "text/uri-list");
 
     if is_file {
@@ -357,6 +351,18 @@ pub enum ClipboardContentType {
     Image,
     File,
     Unsupported,
+}
+
+pub fn get_text_format_from_types(types: &str) -> Option<&'static str> {
+    [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "TEXT",
+        "STRING",
+    ]
+    .into_iter()
+    .find(|mime| has_mime_type(types, mime))
 }
 
 pub fn get_image_format_from_types(types: &str) -> Option<&'static str> {

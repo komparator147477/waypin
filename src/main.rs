@@ -3,11 +3,9 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, Box, Button, Orientation, ScrolledWindow, TextView};
 use std::{cell::Cell, rc::Rc};
-use waypin_lib::image::{self, Image};
-use waypin_lib::{
-    clipboard, detect_clipboard_content_type, get_image_format_from_types, ClipboardBackend,
-    ClipboardContentType, Config,
-};
+use waypin_lib::clipboard::{self, ClipboardContent};
+use waypin_lib::image::Image;
+use waypin_lib::Config;
 
 #[cfg(feature = "global-shortcuts")]
 mod shortcut;
@@ -15,92 +13,14 @@ mod shortcut;
 mod worker;
 use worker::ClipboardWorker;
 
-enum ClipboardContent {
-    Text(String),
-    Image(Image, glib::Bytes, &'static str),
-}
-
-/// Reads supported clipboard content without requiring GTK initialization.
 fn read_clipboard() -> Option<ClipboardContent> {
-    let backend = ClipboardBackend::detect();
-    let list_types = backend.list_types_args();
-    let types_raw = match clipboard::read_output(&list_types, clipboard::MAX_TYPES) {
-        Ok(data) => data,
+    match clipboard::read() {
+        Ok(content) => Some(content),
         Err(error) => {
-            if !program_exists(list_types[0]) {
-                eprintln!(
-                    "waypin needs {} to read the clipboard, but {} is not installed.",
-                    backend.tool(),
-                    list_types[0]
-                );
-            }
-            eprintln!("Could not retrieve clipboard types or clipboard is empty. {error}");
-            return None;
-        }
-    };
-    if types_raw.is_empty() {
-        eprintln!("Could not retrieve clipboard types or clipboard is empty.");
-        return None;
-    }
-    let types = String::from_utf8_lossy(&types_raw);
-    match detect_clipboard_content_type(&types) {
-        ClipboardContentType::File => {
-            eprintln!("Clipboard contains a file list, ignoring.");
-            None
-        }
-        ClipboardContentType::Unsupported => {
-            eprintln!("Clipboard does not contain supported image or text types.");
-            None
-        }
-        ClipboardContentType::Image => {
-            let mime_type = get_image_format_from_types(&types)
-                .expect("image clipboard content must have a supported MIME type");
-            let image_data = read_payload(backend, Some(mime_type))?;
-            match image::decode(&image_data, mime_type) {
-                Ok(image) => Some(ClipboardContent::Image(
-                    image,
-                    glib::Bytes::from_owned(image_data),
-                    mime_type,
-                )),
-                Err(error) => {
-                    eprintln!("waypin: {error}");
-                    None
-                }
-            }
-        }
-        ClipboardContentType::Text => {
-            let text = read_payload(backend, None)?;
-            if text.is_empty() {
-                eprintln!("No text found in clipboard or {} failed.", list_types[0]);
-                None
-            } else {
-                Some(ClipboardContent::Text(
-                    String::from_utf8_lossy(&text).into_owned(),
-                ))
-            }
-        }
-    }
-}
-
-fn read_payload(backend: ClipboardBackend, mime: Option<&str>) -> Option<Vec<u8>> {
-    let limit = if mime.is_some() {
-        clipboard::MAX_PAYLOAD
-    } else {
-        clipboard::MAX_TEXT
-    };
-    match clipboard::read_output(&backend.read_args(mime), limit) {
-        Ok(data) => Some(data),
-        Err(error) => {
-            eprintln!("waypin: could not read clipboard data: {error}");
+            eprintln!("{error}");
             None
         }
     }
-}
-
-/// Whether `program` is found in `PATH`.
-fn program_exists(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
 /// Opens a fresh preview window on `app`. Each call builds an independent
