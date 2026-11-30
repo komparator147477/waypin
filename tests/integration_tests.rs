@@ -153,6 +153,31 @@ fn unsupported_clipboard_is_reported_without_initializing_gtk() {
 }
 
 #[test]
+fn unavailable_explicit_backend_exits_with_a_diagnostic() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'text/plain\\n'; else printf text; fi\n",
+    );
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir(config.path().join("waypin")).unwrap();
+    fs::write(
+        config.path().join("waypin/config"),
+        "[preview]\nbackend=wayland\n",
+    )
+    .unwrap();
+    let output = waypin_command(&tools)
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_RUNTIME_DIR", config.path())
+        .output()
+        .expect("run waypin");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("could not open a display with [preview] backend=wayland"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn invalid_image_does_not_keep_a_one_shot_process_alive() {
     let tools = mock_wl_paste(
         "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'image/png\\n'; else printf bad; fi\n",
@@ -220,7 +245,15 @@ fn x11_previews_text_set_by_xclip() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"hello from x11");
 
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir(config.path().join("waypin")).unwrap();
+    fs::write(
+        config.path().join("waypin/config"),
+        "[preview]\nbackend=x11\n",
+    )
+    .unwrap();
     let mut waypin = Command::new(env!("CARGO_BIN_EXE_waypin"))
+        .env("XDG_CONFIG_HOME", config.path())
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to execute waypin");

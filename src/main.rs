@@ -145,7 +145,7 @@ fn load_user_style(screen: &gtk::gdk::Screen) {
 ///
 /// `on_top` asks the window manager to keep the preview above other windows
 /// (EWMH `_NET_WM_STATE_ABOVE`); it only takes effect under X11/XWayland, see
-/// `choose_gdk_backend`.
+/// `init_gtk`.
 fn prepare_window(window: &ApplicationWindow, on_top: bool) {
     window.style_context().add_class("waypin-preview");
     window.set_keep_above(on_top);
@@ -271,25 +271,26 @@ fn build_image_window(
     Some(window)
 }
 
-/// Pick the GDK backend before `gtk::init()`. Normally GTK autodetects; with
-/// `always-on-top` in a Wayland session it uses XWayland, because GTK3 can't
-/// keep a native Wayland window on top (tested on KDE Plasma 6.8).
-fn choose_gdk_backend(config: &Config) {
+/// Set the preview backend before Gtk opens a display. Clipboard and
+/// shortcut backends continue to follow the desktop session.
+fn init_gtk(config: &Config) -> Result<(), String> {
     let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if waypin_lib::use_xwayland_for_on_top(
+    if let Some(backends) = config.backend.gdk_backends(
         config.always_on_top,
         set("WAYLAND_DISPLAY"),
         set("DISPLAY"),
         set("HYPRLAND_INSTANCE_SIGNATURE"),
     ) {
-        gtk::gdk::set_allowed_backends("x11");
+        gtk::gdk::set_allowed_backends(backends);
     }
-}
-
-fn init_gtk(config: &Config) {
-    choose_gdk_backend(config);
-    gtk::init().expect("Failed to initialize GTK");
+    gtk::init().map_err(|error| {
+        format!(
+            "could not open a display with [preview] backend={}: {error}",
+            config.backend.as_str(),
+        )
+    })?;
     load_icon();
+    Ok(())
 }
 
 fn run_one_shot() -> i32 {
@@ -306,6 +307,11 @@ fn run_one_shot() -> i32 {
     let Some(content) = content else {
         return 1;
     };
+    let config = Config::load();
+    if let Err(error) = init_gtk(&config) {
+        eprintln!("waypin: {error}");
+        return 1;
+    }
     let (worker, thread) = match ClipboardWorker::start(None) {
         Ok(worker) => worker,
         Err(error) => {
@@ -313,9 +319,7 @@ fn run_one_shot() -> i32 {
             return 1;
         }
     };
-    let config = Config::load();
 
-    init_gtk(&config);
     let app = Application::new(None, Default::default());
     // `run` fires `activate` once and returns after the last window closes.
     let preview_worker = worker.clone();
@@ -420,21 +424,30 @@ fn run_background() -> i32 {
     let clipboard_source = clipboard_results.attach(None, move |content| {
         if let Some(content) = content {
             let mut app_ref = preview_app.borrow_mut();
-            let app = app_ref.get_or_insert_with(|| {
-                init_gtk(&config);
-                let app = Application::new(None, Default::default());
-                if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
-                    eprintln!("waypin: GTK application: {e}");
+            if app_ref.is_none() {
+                if let Err(error) = init_gtk(&config) {
+                    eprintln!("waypin: {error}");
+                    preview_worker.read_finished();
+                    return glib::ControlFlow::Continue;
+                }
+                let application = Application::new(None, Default::default());
+                if let Err(error) = application.register(None::<&gtk::gio::Cancellable>) {
+                    eprintln!("waypin: GTK application: {error}");
+                    preview_worker.read_finished();
+                    return glib::ControlFlow::Continue;
                 }
                 let main_loop = preview_loop.clone();
                 let ended = preview_ended.clone();
-                app.connect_window_removed(move |app, _| {
+                application.connect_window_removed(move |app, _| {
                     if ended.get() && app.windows().is_empty() {
                         main_loop.quit();
                     }
                 });
-                app
-            });
+                *app_ref = Some(application);
+            }
+            let app = app_ref
+                .as_ref()
+                .expect("preview application was initialized");
             show_clipboard_content(app, &content, &config, &preview_worker, &image_bytes);
         }
         preview_worker.read_finished();

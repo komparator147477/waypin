@@ -21,11 +21,48 @@ pub fn config_dir() -> Option<PathBuf> {
         .map(|config| config.join("waypin"))
 }
 
+/// Display system used for GTK preview windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DisplayBackend {
+    #[default]
+    Auto,
+    Wayland,
+    X11,
+}
+
+impl DisplayBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+        }
+    }
+
+    pub fn gdk_backends(
+        self,
+        always_on_top: bool,
+        wayland: bool,
+        x11: bool,
+        hyprland: bool,
+    ) -> Option<&'static str> {
+        match self {
+            Self::Auto if use_xwayland_for_on_top(always_on_top, wayland, x11, hyprland) => {
+                Some("x11,*")
+            }
+            Self::Auto => None,
+            Self::Wayland => Some("wayland"),
+            Self::X11 => Some("x11"),
+        }
+    }
+}
+
 /// User settings from `$XDG_CONFIG_HOME/waypin/config` (INI syntax):
 ///
 /// ```ini
 /// [preview]
 /// always-on-top=true
+/// backend=auto
 /// copy-button=true
 ///
 /// [shortcut]
@@ -36,6 +73,7 @@ pub fn config_dir() -> Option<PathBuf> {
 pub struct Config {
     /// Keep preview windows above other windows (default: true — it's a pin).
     pub always_on_top: bool,
+    pub backend: DisplayBackend,
     /// Show the "Copy to Clipboard" button in previews.
     pub copy_button: bool,
     /// Whether `--background` registers a global shortcut at all.
@@ -48,6 +86,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             always_on_top: true,
+            backend: DisplayBackend::Auto,
             copy_button: true,
             shortcut_enabled: true,
             shortcut_trigger: DEFAULT_TRIGGER.to_string(),
@@ -101,6 +140,17 @@ impl Config {
                 }
             }),
         );
+        match file.string("preview", "backend") {
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => config.backend = DisplayBackend::Auto,
+                "wayland" => config.backend = DisplayBackend::Wayland,
+                "x11" => config.backend = DisplayBackend::X11,
+                _ => warnings.push(format!(
+                    "[preview] backend: expected auto, wayland, or x11 (got {value:?})"
+                )),
+            },
+            Err(error) => check("preview", "backend", Err(error)),
+        }
         Ok((config, warnings))
     }
 
@@ -450,6 +500,37 @@ pub fn default_preview_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_explicit_backend_or_preserves_auto_preferences() {
+        for (value, expected) in [
+            ("auto", DisplayBackend::Auto),
+            ("wayland", DisplayBackend::Wayland),
+            ("x11", DisplayBackend::X11),
+        ] {
+            let (config, warnings) = Config::parse(&format!("[preview]\nbackend={value}")).unwrap();
+            assert_eq!(config.backend, expected);
+            assert!(warnings.is_empty());
+        }
+        let (config, warnings) = Config::parse("[preview]\nbackend=invalid").unwrap();
+        assert_eq!(config.backend, DisplayBackend::Auto);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            config.backend.gdk_backends(true, true, true, false),
+            Some("x11,*")
+        );
+        assert_eq!(config.backend.gdk_backends(true, true, true, true), None);
+        assert_eq!(config.backend.gdk_backends(false, true, true, false), None);
+        assert_eq!(config.backend.gdk_backends(true, true, false, false), None);
+        assert_eq!(
+            DisplayBackend::Wayland.gdk_backends(true, true, true, false),
+            Some("wayland")
+        );
+        assert_eq!(
+            DisplayBackend::X11.gdk_backends(true, false, true, false),
+            Some("x11")
+        );
+    }
 
     #[test]
     fn extreme_aspect_ratios_keep_a_visible_pixel() {
