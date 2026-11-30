@@ -8,6 +8,8 @@ use waypin_lib::image::Image;
 use waypin_lib::Config;
 
 #[cfg(feature = "global-shortcuts")]
+mod instance;
+#[cfg(feature = "global-shortcuts")]
 mod shortcut;
 
 mod worker;
@@ -347,36 +349,6 @@ fn load_icon() {
     }
 }
 
-/// One background daemon per user session. Returns `None` if another holds
-/// the lock; the lock is released when the process exits.
-#[cfg(feature = "global-shortcuts")]
-fn single_instance_lock() -> Option<std::fs::File> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let path = dir.join("waypin-background.lock");
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(e) => {
-            eprintln!("waypin: {}: {e}", path.display());
-            return None;
-        }
-    };
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(std::fs::TryLockError::WouldBlock) => None,
-        Err(std::fs::TryLockError::Error(e)) => {
-            eprintln!("waypin: {}: {e}", path.display());
-            Some(file)
-        }
-    }
-}
-
 #[cfg(feature = "global-shortcuts")]
 fn run_background() -> i32 {
     use std::cell::RefCell;
@@ -394,9 +366,16 @@ fn run_background() -> i32 {
         );
         waypin_lib::Trigger::parse(waypin_lib::DEFAULT_TRIGGER).expect("valid default trigger")
     });
-    let Some(_lock) = single_instance_lock() else {
-        eprintln!("waypin: the background daemon is already running.");
-        return 0;
+    let _lock = match instance::lock_current_session() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("waypin: the background daemon is already running.");
+            return 0;
+        }
+        Err(error) => {
+            eprintln!("waypin: could not acquire the session lock: {error}");
+            return 1;
+        }
     };
 
     #[allow(deprecated)]

@@ -59,7 +59,10 @@ fn arguments_print_usage_without_initializing_gtk() {
 /// an empty config, runtime and PATH so the developer's own session can't leak in.
 #[cfg(feature = "global-shortcuts")]
 fn background_command(config: &str) -> (Command, [TempDir; 2]) {
-    let runtime_dir = tempfile::tempdir().expect("failed to create runtime directory");
+    let runtime_dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("failed to create runtime directory");
     let config_home = tempfile::tempdir().expect("failed to create config directory");
     fs::create_dir(config_home.path().join("waypin")).expect("failed to create config dir");
     fs::write(config_home.path().join("waypin/config"), config).expect("failed to write config");
@@ -107,6 +110,22 @@ fn background_mode_can_be_disabled_in_the_config() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
     assert!(stderr.contains("disabled"), "unexpected stderr: {stderr}");
+}
+
+#[cfg(feature = "global-shortcuts")]
+#[test]
+fn background_mode_reports_lock_failure() {
+    let (mut command, directories) = background_command("");
+    let output = command
+        .env("XDG_RUNTIME_DIR", directories[0].path().join("missing"))
+        .output()
+        .expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not acquire the session lock"),
+        "{stderr}"
+    );
 }
 
 #[test]

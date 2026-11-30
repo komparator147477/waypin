@@ -18,6 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 gtk = "0.18.2"
+rustix = { version = "1.1", features = ["process"], optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-backend = { version = "0.3", optional = true }
 wayland-scanner = { version = "0.31", optional = true }
@@ -32,7 +33,7 @@ default = ["global-shortcuts"]
 gui-tests = []
 # `waypin --background`: a global shortcut through Hyprland's protocol,
 # xdg-desktop-portal GlobalShortcuts (gio D-Bus) or an X11 key grab.
-global-shortcuts = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner", "dep:x11rb"]
+global-shortcuts = ["dep:rustix", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner", "dep:x11rb"]
 
 [profile.test]
 opt-level = 1

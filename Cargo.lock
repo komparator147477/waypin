@@ -877,6 +877,7 @@ name = "waypin"
 version = "0.3.0"
 dependencies = [
  "gtk",
+ "rustix",
  "tempfile",
  "wayland-backend",
  "wayland-client",
