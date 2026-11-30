@@ -232,6 +232,18 @@ mod tests {
     }
 
     #[test]
+    fn highly_compressed_png_still_obeys_pixel_limit() {
+        let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, 4097, 4096).unwrap();
+        pixbuf.fill(0x448866ff);
+        let png = pixbuf.save_to_bufferv("png", &[]).unwrap();
+        assert!(png.len() < 512 * 1024);
+        assert!(matches!(
+            decode(&png, "image/png"),
+            Err(ImageError::Dimensions(4097, 4096))
+        ));
+    }
+
+    #[test]
     fn static_gif_preview_keeps_transparency_and_bounds_frames() {
         let data = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
         let image = decode(data, "image/gif").unwrap();

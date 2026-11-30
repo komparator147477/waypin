@@ -1,11 +1,12 @@
 //! Bounded clipboard utility I/O. Run these operations off the GTK thread.
 
+mod backend;
 mod content;
 mod process;
 
 use gtk::glib;
 
-use crate::ClipboardBackend;
+pub use backend::ClipboardBackend;
 pub use content::{read, ClipboardContent, ReadError};
 pub use process::CommandError;
 

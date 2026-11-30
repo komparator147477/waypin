@@ -51,8 +51,9 @@ fn arguments_print_usage_without_initializing_gtk() {
         .output()
         .expect("failed to execute waypin");
 
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+    assert!(output.stderr.is_empty());
 }
 
 /// `waypin --background` in a session with no display and no D-Bus, and with

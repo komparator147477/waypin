@@ -1,15 +1,26 @@
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+
+#[cfg(feature = "global-shortcuts")]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, SyncSender, TrySendError},
     Arc,
 };
 
 use gtk::glib;
-use waypin_lib::clipboard;
+use waypin_lib::clipboard::{self, ClipboardContent};
 
-use crate::{read_clipboard, ClipboardContent};
+pub fn read_clipboard() -> Option<ClipboardContent> {
+    match clipboard::read() {
+        Ok(content) => Some(content),
+        Err(error) => {
+            eprintln!("{error}");
+            None
+        }
+    }
+}
 
 enum Job {
+    #[cfg(feature = "global-shortcuts")]
     Read,
     Copy(Option<&'static str>, glib::Bytes),
     Stop,
@@ -18,12 +29,15 @@ enum Job {
 #[derive(Clone)]
 pub struct ClipboardWorker {
     jobs: SyncSender<Job>,
+    #[cfg(feature = "global-shortcuts")]
     reading: Arc<AtomicBool>,
 }
 
 impl ClipboardWorker {
     pub fn start(
-        results: Option<glib::Sender<Option<ClipboardContent>>>,
+        #[cfg(feature = "global-shortcuts")] results: Option<
+            glib::Sender<Option<ClipboardContent>>,
+        >,
     ) -> std::io::Result<(Self, std::thread::JoinHandle<()>)> {
         let (jobs, receiver) = mpsc::sync_channel(2);
         let worker = std::thread::Builder::new()
@@ -31,6 +45,7 @@ impl ClipboardWorker {
             .spawn(move || {
                 while let Ok(job) = receiver.recv() {
                     match job {
+                        #[cfg(feature = "global-shortcuts")]
                         Job::Read => {
                             if let Some(sender) = &results {
                                 if sender.send(read_clipboard()).is_err() {
@@ -50,18 +65,21 @@ impl ClipboardWorker {
         Ok((
             Self {
                 jobs,
+                #[cfg(feature = "global-shortcuts")]
                 reading: Arc::default(),
             },
             worker,
         ))
     }
 
+    #[cfg(feature = "global-shortcuts")]
     pub fn read(&self) {
         if !self.reading.swap(true, Ordering::AcqRel) && self.jobs.try_send(Job::Read).is_err() {
             self.read_finished();
         }
     }
 
+    #[cfg(feature = "global-shortcuts")]
     pub fn read_finished(&self) {
         self.reading.store(false, Ordering::Release);
     }

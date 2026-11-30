@@ -1,304 +1,34 @@
-use gtk::gdk::prelude::GdkPixbufExt;
-use gtk::glib;
+use std::cell::{Cell, RefCell};
+use std::process::ExitCode;
+use std::rc::Rc;
+
 use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow, Box, Button, Orientation, ScrolledWindow, TextView};
-use std::{cell::Cell, rc::Rc};
-use waypin_lib::clipboard::{self, ClipboardContent};
-use waypin_lib::image::Image;
+use gtk::Application;
 use waypin_lib::Config;
 
 #[cfg(feature = "global-shortcuts")]
+mod daemon;
+#[cfg(feature = "global-shortcuts")]
 mod instance;
+mod preview;
 #[cfg(feature = "global-shortcuts")]
 mod shortcut;
-
 mod worker;
-use worker::ClipboardWorker;
 
-fn read_clipboard() -> Option<ClipboardContent> {
-    match clipboard::read() {
-        Ok(content) => Some(content),
-        Err(error) => {
-            eprintln!("{error}");
-            None
-        }
-    }
-}
+use worker::{read_clipboard, ClipboardWorker};
 
-/// Opens a fresh preview window on `app`. Each call builds an independent
-/// `ApplicationWindow`, so the daemon can show several previews at once.
-fn show_clipboard_content(
-    app: &Application,
-    content: &ClipboardContent,
-    config: &Config,
-    worker: &ClipboardWorker,
-    image_bytes: &Rc<Cell<usize>>,
-) -> bool {
-    const MAX_WINDOWS: usize = 8;
-    const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
-    if app.windows().len() >= MAX_WINDOWS {
-        eprintln!("waypin: close a preview before opening another");
-        return false;
-    }
-    match content {
-        ClipboardContent::Text(text) => build_text_window(app, text, config, worker),
-        ClipboardContent::Image(image, data, mime_type) => {
-            let bytes = image.surface_bytes() + if config.copy_button { data.len() } else { 0 };
-            if image_bytes.get() + bytes > MAX_IMAGE_BYTES {
-                eprintln!("waypin: close an image preview to free memory");
-                return false;
-            }
-            let Some(window) = build_image_window(app, image, data, mime_type, config, worker)
-            else {
-                return false;
-            };
-            image_bytes.set(image_bytes.get() + bytes);
-            let image_bytes = image_bytes.clone();
-            window.connect_destroy(move |_| image_bytes.set(image_bytes.get() - bytes));
-        }
-    }
-    true
-}
-
-fn build_text_window(app: &Application, text: &str, config: &Config, worker: &ClipboardWorker) {
-    let window = ApplicationWindow::new(app);
-    window.set_title("Clipboard Text");
-    window.set_default_size(400, 300);
-    window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-    prepare_window(&window, config.always_on_top);
-
-    let vbox = Box::new(Orientation::Vertical, 10);
-    vbox.set_margin_top(16);
-    vbox.set_margin_bottom(16);
-    vbox.set_margin_start(16);
-    vbox.set_margin_end(16);
-
-    let scrolled = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
-    scrolled.set_min_content_height(180);
-    scrolled.set_min_content_width(350);
-    let text_view = TextView::new();
-    text_view.set_wrap_mode(gtk::WrapMode::Word);
-    if let Some(buffer) = text_view.buffer() {
-        buffer.set_text(text);
-    }
-    scrolled.add(&text_view);
-    vbox.pack_start(&scrolled, true, true, 0);
-
-    if config.copy_button {
-        let copy_btn = Button::with_label("Copy to Clipboard");
-        copy_btn.set_margin_top(10);
-        copy_btn.set_halign(gtk::Align::End);
-        let text_view_clone = text_view.clone();
-        let worker = worker.clone();
-        copy_btn.connect_clicked(move |_| {
-            if let Some(buffer) = text_view_clone.buffer() {
-                let start = buffer.start_iter();
-                let end = buffer.end_iter();
-                if let Some(text_to_copy) = buffer.text(&start, &end, false) {
-                    if text_to_copy.len() <= clipboard::MAX_TEXT {
-                        worker.copy(None, glib::Bytes::from_owned(text_to_copy));
-                    } else {
-                        eprintln!("waypin: edited text exceeds the clipboard size limit");
-                    }
-                }
-            }
-        });
-        vbox.pack_start(&copy_btn, false, false, 0);
-    }
-
-    window.add(&vbox);
-    window.show_all();
-    window.present();
-}
-
-/// `$XDG_CONFIG_HOME/waypin/style.css`: optional user styling for preview
-/// windows, e.g. a translucent background (see README).
-fn user_style_path() -> Option<std::path::PathBuf> {
-    waypin_lib::config_dir().map(|dir| dir.join("style.css"))
-}
-
-/// Load the user stylesheet once per process.
-fn load_user_style(screen: &gtk::gdk::Screen) {
-    thread_local! {
-        static LOADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if LOADED.with(|loaded| loaded.replace(true)) {
-        return;
-    }
-    let Some(path) = user_style_path().filter(|p| p.exists()) else {
-        return;
-    };
-    let provider = gtk::CssProvider::new();
-    match provider.load_from_path(&path.to_string_lossy()) {
-        Ok(()) => gtk::StyleContext::add_provider_for_screen(
-            screen,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_USER,
-        ),
-        Err(error) => eprintln!("waypin: {}: {error}", path.display()),
-    }
-}
-
-/// Tag the window for user styling and give it an RGBA visual, so a
-/// translucent background in style.css works. Without a user style the
-/// theme's opaque background is drawn as usual. Esc closes the preview.
-///
-/// `on_top` asks the window manager to keep the preview above other windows
-/// (EWMH `_NET_WM_STATE_ABOVE`); it only takes effect under X11/XWayland, see
-/// `init_gtk`.
-fn prepare_window(window: &ApplicationWindow, on_top: bool) {
-    window.style_context().add_class("waypin-preview");
-    window.set_keep_above(on_top);
-    window.connect_key_press_event(|window, event| {
-        if event.keyval() == gtk::gdk::keys::constants::Escape {
-            window.close();
-            return gtk::glib::Propagation::Stop;
-        }
-        gtk::glib::Propagation::Proceed
-    });
-    let Some(screen) = GtkWindowExt::screen(window) else {
-        return;
-    };
-    if let Some(visual) = screen.rgba_visual() {
-        window.set_visual(Some(&visual));
-    }
-    load_user_style(&screen);
-}
-
-/// Small images open enlarged to at least this long side.
-const MIN_PREVIEW_LONG_SIDE: i32 = 400;
-
-/// Largest default window size that fits on every monitor.
-fn max_window_size() -> (i32, i32) {
-    const FALLBACK: (i32, i32) = (1600, 1000);
-    let Some(display) = gtk::gdk::Display::default() else {
-        return FALLBACK;
-    };
-    let mut size: Option<(i32, i32)> = None;
-    for i in 0..display.n_monitors() {
-        if let Some(monitor) = display.monitor(i) {
-            let area = monitor.workarea();
-            let (w, h) = (area.width() * 85 / 100, area.height() * 85 / 100);
-            size = Some(size.map_or((w, h), |(sw, sh)| (sw.min(w), sh.min(h))));
-        }
-    }
-    size.filter(|&(w, h)| w > 0 && h > 0).unwrap_or(FALLBACK)
-}
-
-fn build_image_window(
-    app: &Application,
-    image: &Image,
-    img_data: &glib::Bytes,
-    mime_type: &'static str,
-    config: &Config,
-    worker: &ClipboardWorker,
-) -> Option<ApplicationWindow> {
-    let pixbuf = image.pixbuf();
-    let (width, height) = (pixbuf.width(), pixbuf.height());
-    let surface = pixbuf
-        .create_surface(1, None::<&gtk::gdk::Window>)
-        .filter(|s| s.status().is_ok());
-    let Some(surface) = surface else {
-        eprintln!("waypin: could not allocate image preview surface");
-        return None;
-    };
-    let window = ApplicationWindow::new(app);
-    window.set_title("Clipboard Image");
-    window.set_resizable(true);
-    window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-
-    prepare_window(&window, config.always_on_top);
-
-    // The image is drawn scaled to whatever size the window has. A drawing
-    // area has no size of its own, so the window can grow and shrink freely
-    // (a GtkImage holding the scaled picture kept the window at that size).
-    let area = gtk::DrawingArea::new();
-    area.set_hexpand(true);
-    area.set_vexpand(true);
-
-    let overlay = gtk::Overlay::new();
-    overlay.add(&area);
-    if config.copy_button {
-        // The button floats over the image's corner instead of taking a strip
-        // of its own, so the window can match the image exactly.
-        let copy_btn = Button::with_label("Copy to Clipboard");
-        copy_btn.set_halign(gtk::Align::End);
-        copy_btn.set_valign(gtk::Align::End);
-        copy_btn.set_margin_bottom(10);
-        copy_btn.set_margin_end(10);
-        let data = img_data.clone();
-        let worker = worker.clone();
-        copy_btn.connect_clicked(move |_| worker.copy(Some(mime_type), data.clone()));
-        overlay.add_overlay(&copy_btn);
-    }
-    window.add(&overlay);
-
-    // Fit the image on screen keeping its aspect ratio; small images are
-    // enlarged to a readable size.
-    let (max_w, max_h) = max_window_size();
-    let (default_w, default_h) =
-        waypin_lib::default_preview_size(width, height, max_w, max_h, MIN_PREVIEW_LONG_SIDE);
-    window.set_default_size(default_w.max(100), default_h.max(100));
-    window.set_size_request(100, 100);
-
-    // Keep one native-size surface and let Cairo sample it at the current
-    // device scale. Resizing and scale changes need no replacement buffers.
-    area.connect_draw(move |area, cr| {
-        let (w, h) = (area.allocated_width(), area.allocated_height());
-        let (draw_w, draw_h) = waypin_lib::compute_scaled_dimensions(width, height, w, h, true);
-        if draw_w > 0 && draw_h > 0 && cr.save().is_ok() {
-            cr.translate(f64::from(w - draw_w) / 2.0, f64::from(h - draw_h) / 2.0);
-            cr.scale(
-                f64::from(draw_w) / f64::from(width),
-                f64::from(draw_h) / f64::from(height),
-            );
-            if cr.set_source_surface(&surface, 0.0, 0.0).is_ok() {
-                cr.source().set_filter(gtk::cairo::Filter::Bilinear);
-                cr.source().set_extend(gtk::cairo::Extend::Pad);
-                cr.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
-                let _ = cr.fill();
-            }
-            let _ = cr.restore();
-        }
-        glib::Propagation::Proceed
-    });
-
-    window.show_all();
-    // Don't start with the floating button focused: its focus ring would sit
-    // on top of the image.
-    window.set_focus(None::<&gtk::Widget>);
-    window.present();
-    Some(window)
-}
-
-/// Set the preview backend before Gtk opens a display. Clipboard and
-/// shortcut backends continue to follow the desktop session.
-fn init_gtk(config: &Config) -> Result<(), String> {
-    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if let Some(backends) = config.backend.gdk_backends(
-        config.always_on_top,
-        set("WAYLAND_DISPLAY"),
-        set("DISPLAY"),
-        set("HYPRLAND_INSTANCE_SIGNATURE"),
-    ) {
-        gtk::gdk::set_allowed_backends(backends);
-    }
-    gtk::init().map_err(|error| {
-        format!(
-            "could not open a display with [preview] backend={}: {error}",
-            config.backend.as_str(),
-        )
-    })?;
-    load_icon();
-    Ok(())
-}
-
-fn run_one_shot() -> i32 {
+fn run_one_shot() -> u8 {
     let content = match std::thread::Builder::new()
         .name("waypin-clipboard".into())
         .spawn(read_clipboard)
     {
-        Ok(thread) => thread.join().expect("clipboard reader panicked"),
+        Ok(thread) => match thread.join() {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("waypin: clipboard reader panicked");
+                return 1;
+            }
+        },
         Err(error) => {
             eprintln!("waypin: could not start clipboard reader: {error}");
             return 1;
@@ -308,11 +38,14 @@ fn run_one_shot() -> i32 {
         return 1;
     };
     let config = Config::load();
-    if let Err(error) = init_gtk(&config) {
+    if let Err(error) = preview::init_gtk(&config) {
         eprintln!("waypin: {error}");
         return 1;
     }
-    let (worker, thread) = match ClipboardWorker::start(None) {
+    let (worker, thread) = match ClipboardWorker::start(
+        #[cfg(feature = "global-shortcuts")]
+        None,
+    ) {
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("waypin: could not start clipboard worker: {error}");
@@ -323,13 +56,13 @@ fn run_one_shot() -> i32 {
     let app = Application::new(None, Default::default());
     // `run` fires `activate` once and returns after the last window closes.
     let preview_worker = worker.clone();
-    let content = std::cell::RefCell::new(Some(content));
+    let content = RefCell::new(Some(content));
     let image_bytes = Rc::default();
     let failed = Rc::new(Cell::new(false));
     let failed_activation = failed.clone();
     app.connect_activate(move |app| {
         if let Some(content) = content.borrow_mut().take() {
-            failed_activation.set(!show_clipboard_content(
+            failed_activation.set(!preview::show(
                 app,
                 &content,
                 &config,
@@ -338,210 +71,51 @@ fn run_one_shot() -> i32 {
             ));
         }
     });
-    app.run();
+    let status = app.run();
     worker.stop(thread);
-    i32::from(failed.get())
-}
-
-fn load_icon() {
-    const ICON: &[u8] = include_bytes!("icon.ico");
-    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
-    if loader.write(ICON).is_ok() && loader.close().is_ok() {
-        if let Some(icon_pixbuf) = loader.pixbuf() {
-            gtk::Window::set_default_icon(&icon_pixbuf);
-        }
+    if failed.get() {
+        1
+    } else {
+        status.value() as u8
     }
 }
 
-#[cfg(feature = "global-shortcuts")]
-fn run_background() -> i32 {
-    use std::cell::RefCell;
-    use std::sync::Arc;
-
-    let config = Config::load();
-    if !config.shortcut_enabled {
-        eprintln!("waypin: the global shortcut is disabled ([shortcut] enabled=false).");
-        return 0;
-    }
-    let trigger = waypin_lib::Trigger::parse(&config.shortcut_trigger).unwrap_or_else(|e| {
-        eprintln!(
-            "waypin: [shortcut] trigger: {e}; using {}",
-            waypin_lib::DEFAULT_TRIGGER
-        );
-        waypin_lib::Trigger::parse(waypin_lib::DEFAULT_TRIGGER).expect("valid default trigger")
-    });
-    let _lock = match instance::lock_current_session() {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            eprintln!("waypin: the background daemon is already running.");
-            return 0;
-        }
-        Err(error) => {
-            eprintln!("waypin: could not acquire the session lock: {error}");
-            return 1;
-        }
-    };
-
-    #[allow(deprecated)]
-    let (results, clipboard_results) = glib::MainContext::channel(glib::Priority::DEFAULT);
-    let (worker, clipboard_thread) = match ClipboardWorker::start(Some(results)) {
-        Ok(worker) => worker,
-        Err(error) => {
-            eprintln!("waypin: could not start clipboard worker: {error}");
-            return 1;
-        }
-    };
-    let shortcut_worker = worker.clone();
-    #[allow(deprecated)]
-    let (sender, receiver) = glib::MainContext::channel(glib::Priority::DEFAULT);
-    let stop = gtk::gio::Cancellable::new();
-    let listener_stop = stop.clone();
-    let shortcut_thread = match std::thread::Builder::new()
-        .name("waypin-shortcut".into())
-        .spawn(move || {
-            let on_pressed: shortcut::OnPressed = Arc::new(move || shortcut_worker.read());
-            let _ = sender.send(shortcut::supervise(on_pressed, &trigger, &listener_stop));
-        }) {
-        Ok(thread) => thread,
-        Err(error) => {
-            eprintln!("waypin: could not start shortcut listener: {error}");
-            worker.stop(clipboard_thread);
-            return 1;
-        }
-    };
-
-    // GTK is initialized on the first press that finds something to show, so
-    // the idle daemon stays small. Closing previews never ends the daemon.
-    let app: Rc<RefCell<Option<Application>>> = Rc::default();
-    let exit_code = Rc::new(std::cell::Cell::new(0));
-    let main_loop = gtk::glib::MainLoop::new(None, false);
-    let listener_ended = Rc::new(Cell::new(false));
-    let preview_app = app.clone();
-    let preview_loop = main_loop.clone();
-    let preview_ended = listener_ended.clone();
-    let preview_worker = worker.clone();
-    let image_bytes = Rc::default();
-    let clipboard_source = clipboard_results.attach(None, move |content| {
-        if let Some(content) = content {
-            let mut app_ref = preview_app.borrow_mut();
-            if app_ref.is_none() {
-                if let Err(error) = init_gtk(&config) {
-                    eprintln!("waypin: {error}");
-                    preview_worker.read_finished();
-                    return glib::ControlFlow::Continue;
-                }
-                let application = Application::new(None, Default::default());
-                if let Err(error) = application.register(None::<&gtk::gio::Cancellable>) {
-                    eprintln!("waypin: GTK application: {error}");
-                    preview_worker.read_finished();
-                    return glib::ControlFlow::Continue;
-                }
-                let main_loop = preview_loop.clone();
-                let ended = preview_ended.clone();
-                application.connect_window_removed(move |app, _| {
-                    if ended.get() && app.windows().is_empty() {
-                        main_loop.quit();
-                    }
-                });
-                *app_ref = Some(application);
-            }
-            let app = app_ref
-                .as_ref()
-                .expect("preview application was initialized");
-            show_clipboard_content(app, &content, &config, &preview_worker, &image_bytes);
-        }
-        preview_worker.read_finished();
-        glib::ControlFlow::Continue
-    });
-    let shortcut_source = receiver.attach(None, {
-        let main_loop = main_loop.clone();
-        let exit_code = exit_code.clone();
-        move |event| {
-            match event {
-                shortcut::Ended::Unavailable(reasons) => eprintln!(
-                    "waypin: this session offers no global shortcut ({reasons}).\n\
-                     Bind the command `waypin` to a key in your system settings instead."
-                ),
-                shortcut::Ended::Cancelled => {
-                    eprintln!("waypin: shortcut registration was cancelled")
-                }
-                shortcut::Ended::Failed(error) => {
-                    eprintln!("waypin: background shortcut listener failed: {error}");
-                    exit_code.set(1);
-                }
-                shortcut::Ended::Stopped => {}
-            }
-            listener_ended.set(true);
-            if app
-                .borrow()
-                .as_ref()
-                .is_none_or(|app| app.windows().is_empty())
-            {
-                main_loop.quit();
-            }
-            glib::ControlFlow::Break
-        }
-    });
-
-    // SIGINT and SIGTERM are delivered on the main context.
-    let signals = [2, 15].map(|signal| {
-        let main_loop = main_loop.clone();
-        glib::unix_signal_add_local(signal, move || {
-            main_loop.quit();
-            glib::ControlFlow::Continue
-        })
-    });
-    main_loop.run();
-    use gtk::gio::prelude::CancellableExt;
-    stop.cancel();
-    for signal in signals {
-        signal.remove();
-    }
-    if let Some(source) = glib::MainContext::default().find_source_by_id(&shortcut_source) {
-        source.destroy();
-    }
-    clipboard_source.remove();
-    worker.stop(clipboard_thread);
-    if shortcut_thread.join().is_err() {
-        eprintln!("waypin: shortcut listener panicked");
-        exit_code.set(1);
-    }
-    exit_code.get()
-}
-
-fn print_usage(prog: &str) {
-    eprintln!(
-        "Usage: {prog} [--background]\n\
+fn usage(program: &str) -> String {
+    format!(
+        "Usage: {program} [--background | --help]\n\
          \n\
          Without arguments: show the clipboard in a window.\n\
          --background: stay running and show the clipboard on every press of\n\
          the shortcut (default Ctrl+Shift+Print).\n\
          Settings: ~/.config/waypin/config"
-    );
+    )
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
-    if args.len() == 2 && args[1] == "--background" {
-        #[cfg(feature = "global-shortcuts")]
-        {
-            std::process::exit(run_background());
-        }
-        #[cfg(not(feature = "global-shortcuts"))]
-        {
-            eprintln!(
-                "waypin was built without the `global-shortcuts` feature; \
-                 --background is unavailable."
-            );
-            std::process::exit(2);
+fn main() -> ExitCode {
+    let mut args = std::env::args_os();
+    let program = args.next().unwrap_or_else(|| "waypin".into());
+    let program = program.to_string_lossy();
+    let Some(option) = args.next() else {
+        return run_one_shot().into();
+    };
+    if args.next().is_none() {
+        match option.to_str() {
+            Some("--help" | "-h") => {
+                println!("{}", usage(&program));
+                return ExitCode::SUCCESS;
+            }
+            Some("--background") => {
+                #[cfg(feature = "global-shortcuts")]
+                return daemon::run().into();
+                #[cfg(not(feature = "global-shortcuts"))]
+                {
+                    eprintln!("waypin was built without the global-shortcuts feature.");
+                    return 2.into();
+                }
+            }
+            _ => {}
         }
     }
-
-    if args.len() > 1 {
-        print_usage(&args[0]);
-        std::process::exit(1);
-    }
-
-    std::process::exit(run_one_shot());
+    eprintln!("{}", usage(&program));
+    ExitCode::FAILURE
 }
