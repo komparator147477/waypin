@@ -1,12 +1,16 @@
 //! GTK3 display setup and preview-window resource accounting.
 
+#[cfg(feature = "top-wayland")]
+mod appearance;
 mod image;
+#[cfg(feature = "top-wayland")]
+mod layer;
 mod text;
 
 use std::{cell::Cell, rc::Rc};
 
-use gtk::{prelude::*, Application, ApplicationWindow};
-use waypin_lib::{clipboard::ClipboardContent, Config};
+use gtk::{prelude::*, Application, ApplicationWindow, Widget};
+use waypin_lib::{clipboard::ClipboardContent, Config, DisplayBackend};
 
 use crate::worker::ClipboardWorker;
 
@@ -42,6 +46,40 @@ pub fn show(
         }
     }
     true
+}
+
+/// Show the same content in a regular preview or in the experimental layer.
+fn show_window(
+    app: &Application,
+    content: &impl IsA<Widget>,
+    title: &str,
+    size: (i32, i32),
+    config: &Config,
+    focus_content: bool,
+) -> ApplicationWindow {
+    let window = ApplicationWindow::new(app);
+    window.set_title(title);
+    #[cfg(feature = "top-wayland")]
+    if config.backend == DisplayBackend::TopWayland && gtk_layer_shell::is_supported() {
+        prepare_window(&window, false);
+        layer::show(&window, content, title, size);
+        if !focus_content {
+            window.set_focus(None::<&Widget>);
+        }
+        return window;
+    }
+
+    window.set_default_size(size.0, size.1);
+    window.set_size_request(100, 100);
+    window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
+    prepare_window(&window, config.always_on_top);
+    window.add(content);
+    window.show_all();
+    if !focus_content {
+        window.set_focus(None::<&Widget>);
+    }
+    window.present();
+    window
 }
 
 /// `$XDG_CONFIG_HOME/waypin/style.css`: optional user styling for preview
@@ -116,6 +154,18 @@ pub fn init_gtk(config: &Config) -> Result<(), String> {
             config.backend.as_str(),
         )
     })?;
+    if config.backend == DisplayBackend::TopWayland {
+        #[cfg(feature = "top-wayland")]
+        if gtk_layer_shell::is_supported() {
+            appearance::start();
+        } else {
+            eprintln!("waypin: this compositor lacks Wayland Layer Shell. Opening a regular Wayland preview.");
+        }
+        #[cfg(not(feature = "top-wayland"))]
+        eprintln!(
+            "waypin: this build lacks top-wayland support. Opening a regular Wayland preview."
+        );
+    }
     load_icon();
     Ok(())
 }

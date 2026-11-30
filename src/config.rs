@@ -19,6 +19,7 @@ pub enum DisplayBackend {
     #[default]
     Auto,
     Wayland,
+    TopWayland,
     X11,
 }
 
@@ -27,6 +28,7 @@ impl DisplayBackend {
         match self {
             Self::Auto => "auto",
             Self::Wayland => "wayland",
+            Self::TopWayland => "top-wayland",
             Self::X11 => "x11",
         }
     }
@@ -43,7 +45,7 @@ impl DisplayBackend {
                 Some("x11,*")
             }
             Self::Auto => None,
-            Self::Wayland => Some("wayland"),
+            Self::Wayland | Self::TopWayland => Some("wayland"),
             Self::X11 => Some("x11"),
         }
     }
@@ -136,9 +138,10 @@ impl Config {
             Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
                 "auto" => config.backend = DisplayBackend::Auto,
                 "wayland" => config.backend = DisplayBackend::Wayland,
+                "top-wayland" => config.backend = DisplayBackend::TopWayland,
                 "x11" => config.backend = DisplayBackend::X11,
                 _ => warnings.push(format!(
-                    "[preview] backend: expected auto, wayland, or x11 (got {value:?})"
+                    "[preview] backend: expected auto, x11, wayland, or top-wayland (got {value:?})"
                 )),
             },
             Err(error) => check("preview", "backend", Err(error)),

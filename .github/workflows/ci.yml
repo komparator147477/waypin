@@ -24,7 +24,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev wl-clipboard xclip xvfb dbus-daemon
+          sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev libgtk-layer-shell-dev wl-clipboard xclip xvfb dbus-daemon
 
       - name: Install stable Rust
         run: |
@@ -65,7 +65,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev
+          sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev libgtk-layer-shell-dev
 
       - name: Check Rust 1.89.0
         run: |
@@ -78,7 +78,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install Arch dependencies
-        run: pacman -Syu --noconfirm --needed rust gtk3 gdk-pixbuf2 wl-clipboard git make pkg-config
+        run: pacman -Syu --noconfirm --needed rust gtk3 gdk-pixbuf2 gtk-layer-shell wl-clipboard git make pkg-config
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

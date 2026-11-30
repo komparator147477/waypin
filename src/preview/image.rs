@@ -2,7 +2,7 @@ use gtk::gdk::prelude::GdkPixbufExt;
 use gtk::{glib, prelude::*, Application, ApplicationWindow, Button};
 use waypin_lib::{image::Image, Config};
 
-use super::prepare_window;
+use super::show_window;
 use crate::worker::ClipboardWorker;
 
 /// Small images open enlarged to at least this long side.
@@ -42,13 +42,6 @@ pub(super) fn show(
         eprintln!("waypin: could not allocate image preview surface");
         return None;
     };
-    let window = ApplicationWindow::new(app);
-    window.set_title("Clipboard Image");
-    window.set_resizable(true);
-    window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-
-    prepare_window(&window, config.always_on_top);
-
     // The image is drawn scaled to whatever size the window has. A drawing
     // area has no size of its own, so the window can grow and shrink freely
     // (a GtkImage holding the scaled picture kept the window at that size).
@@ -71,15 +64,12 @@ pub(super) fn show(
         copy_btn.connect_clicked(move |_| worker.copy(Some(mime_type), data.clone()));
         overlay.add_overlay(&copy_btn);
     }
-    window.add(&overlay);
 
     // Fit the image on screen keeping its aspect ratio; small images are
     // enlarged to a readable size.
     let (max_w, max_h) = max_window_size();
     let (default_w, default_h) =
         waypin_lib::default_preview_size(width, height, max_w, max_h, MIN_PREVIEW_LONG_SIDE);
-    window.set_default_size(default_w.max(100), default_h.max(100));
-    window.set_size_request(100, 100);
 
     // Keep one native-size surface and let Cairo sample it at the current
     // device scale. Resizing and scale changes need no replacement buffers.
@@ -103,10 +93,13 @@ pub(super) fn show(
         glib::Propagation::Proceed
     });
 
-    window.show_all();
-    // Don't start with the floating button focused: its focus ring would sit
-    // on top of the image.
-    window.set_focus(None::<&gtk::Widget>);
-    window.present();
-    Some(window)
+    // Keep the copy button's focus ring off the image when it opens.
+    Some(show_window(
+        app,
+        &overlay,
+        "Clipboard Image",
+        (default_w.max(100), default_h.max(100)),
+        config,
+        false,
+    ))
 }

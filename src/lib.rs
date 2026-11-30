@@ -261,6 +261,7 @@ mod tests {
         for (value, expected) in [
             ("auto", DisplayBackend::Auto),
             ("wayland", DisplayBackend::Wayland),
+            ("top-wayland", DisplayBackend::TopWayland),
             ("x11", DisplayBackend::X11),
         ] {
             let (config, warnings) = Config::parse(&format!("[preview]\nbackend={value}")).unwrap();
@@ -279,6 +280,10 @@ mod tests {
         assert_eq!(config.backend.gdk_backends(true, true, false, false), None);
         assert_eq!(
             DisplayBackend::Wayland.gdk_backends(true, true, true, false),
+            Some("wayland")
+        );
+        assert_eq!(
+            DisplayBackend::TopWayland.gdk_backends(false, true, true, false),
             Some("wayland")
         );
         assert_eq!(

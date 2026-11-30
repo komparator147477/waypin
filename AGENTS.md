@@ -8,17 +8,17 @@ Compact guidance for OpenCode sessions working in this repo.
 
 ## System dependencies (required at build and runtime)
 
-GTK3, gdk-pixbuf-2.0, `wl-clipboard` (provides `wl-paste`/`wl-copy`), `xclip` on X11.
+GTK3, gdk-pixbuf-2.0, gtk-layer-shell (default-enabled `top-wayland` feature), `wl-clipboard` (provides `wl-paste`/`wl-copy`), `xclip` on X11.
 
-- Debian/Ubuntu: `sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev wl-clipboard xclip xvfb dbus-daemon`
-- Arch: `sudo pacman -S gtk3 gdk-pixbuf2 wl-clipboard pkg-config`
+- Debian/Ubuntu: `sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev libgtk-layer-shell-dev wl-clipboard xclip xvfb dbus-daemon`
+- Arch: `sudo pacman -S gtk3 gdk-pixbuf2 gtk-layer-shell wl-clipboard pkg-config`
 
 Build will fail at the `system-deps` / `pkg-config` step without the GTK3 dev packages.
 
 ## Commands
 
 - Build: `cargo build --locked` or `cargo build --locked --release`.
-- Global shortcuts are enabled by default. Use `cargo build --locked --no-default-features` for a one-shot-only binary.
+- Global shortcuts and the experimental Wayland overlay are enabled at build time by default. Use `cargo build --locked --no-default-features` for a one-shot-only binary.
 - Run: `cargo run` opens the clipboard once, and `cargo run -- --background` starts the shortcut daemon.
 - Unit tests: `cargo test --locked --lib`.
 - Headless integration and mocked portal tests: `env -u WAYLAND_DISPLAY WAYPIN_TEST_XVFB=1 xvfb-run -a timeout 6m cargo test --locked --all-features`. Enable the Xvfb flag only on an isolated display because the test temporarily remaps a key.
@@ -42,5 +42,5 @@ Build will fail at the `system-deps` / `pkg-config` step without the GTK3 dev pa
 - `src/main.rs` handles the CLI and one-shot mode. `src/daemon.rs` coordinates the shortcut listener, clipboard worker, and GLib event loop. The daemon initializes GTK only when the first usable preview arrives. The instance lock is scoped by Wayland socket or X11 server, under the user's private runtime directory.
 - `src/clipboard/` owns utility selection, subprocess deadlines, MIME negotiation, and payload limits. It rechecks the offered format after retrieval because the tools expose no owner token. `src/worker.rs` serializes jobs and permits one outstanding shortcut read.
 - `src/image.rs` validates supported image headers before decoding with GdkPixbuf. It hands immutable bytes back to the main thread. `src/preview/` owns GTK windows and budgets, and reuses one Cairo surface per open image. `src/lib.rs` re-exports configuration and clipboard entry points.
-- `src/config.rs` parses the INI config. `[preview] backend=auto` prefers XWayland for keep-above when available, except on Hyprland where a window rule can pin the native GTK window. Explicit `wayland` and `x11` values affect GTK previews only.
+- `src/config.rs` parses the INI config. `[preview] backend=auto` prefers XWayland for keep-above when available, except on Hyprland where a window rule can pin the native GTK window. Explicit `wayland` and `x11` values affect GTK previews only. `top-wayland` opens the same content in a Layer Shell overlay. `src/preview/layer.rs` keeps the Wayland surface stationary so drag events use stable output-relative coordinates, and restricts the input region to the visible window.
 - `src/shortcut/` is feature-gated. The listener tries the native Hyprland protocol or an X11 grab before the portal, and retries transient failures with bounded backoff. The portal subscribes before issuing requests and binds each new session so existing KDE shortcuts receive `Activated`. X11 observes XKB and core map changes and retains unaffected grabs.

@@ -1,19 +1,10 @@
-use gtk::{
-    glib, prelude::*, Application, ApplicationWindow, Box, Button, Orientation, ScrolledWindow,
-    TextView,
-};
+use gtk::{glib, prelude::*, Application, Box, Button, Orientation, ScrolledWindow, TextView};
 use waypin_lib::{clipboard, Config};
 
-use super::prepare_window;
+use super::show_window;
 use crate::worker::ClipboardWorker;
 
 pub(super) fn show(app: &Application, text: &str, config: &Config, worker: &ClipboardWorker) {
-    let window = ApplicationWindow::new(app);
-    window.set_title("Clipboard Text");
-    window.set_default_size(400, 300);
-    window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
-    prepare_window(&window, config.always_on_top);
-
     let vbox = Box::new(Orientation::Vertical, 10);
     vbox.set_margin_top(16);
     vbox.set_margin_bottom(16);
@@ -53,7 +44,5 @@ pub(super) fn show(app: &Application, text: &str, config: &Config, worker: &Clip
         vbox.pack_start(&copy_btn, false, false, 0);
     }
 
-    window.add(&vbox);
-    window.show_all();
-    window.present();
+    show_window(app, &vbox, "Clipboard Text", (400, 300), config, true);
 }

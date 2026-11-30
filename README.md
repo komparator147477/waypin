@@ -19,7 +19,7 @@
 yay -S waypin
 ```
 
-**Other distributions:** install Rust, the GTK 3 development files and
+**Other distributions:** install Rust, the GTK 3 and GTK Layer Shell development files, and
 wl-clipboard (plus `xclip` if you use X11), then:
 
 ```bash
@@ -94,7 +94,7 @@ your session; it listens for Ctrl+Shift+Print. In an X11 session waypin needs
 [preview]
 # Request that previews stay above other windows.
 always-on-top=true
-# Preview display backend: auto, wayland, or x11.
+# Preview backend: auto, x11, wayland, or top-wayland.
 backend=auto
 # Show the Copy to Clipboard button.
 copy-button=true
@@ -118,6 +118,13 @@ the preview windows.
 GTK3 cannot keep native Wayland windows above others on its own. Use a
 compositor window rule when supported. Native Wayland can render more
 sharply under fractional display scaling than XWayland.
+
+Set `backend=top-wayland` to try an always-on-top native Wayland preview
+on desktops that support Layer Shell, such as Budgie with labwc. Drag the
+titlebar to move the preview within its screen. It follows your system’s
+light or dark preference. Close it with the titlebar
+button or press Esc while it has focus. On a compositor without Layer
+Shell, Waypin opens a regular Wayland preview.
 
 ## Look
 
