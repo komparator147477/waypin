@@ -84,18 +84,19 @@ pub fn run() -> u8 {
     let preview_worker = worker.clone();
     let image_bytes = Rc::default();
     let clipboard_source = clipboard_results.attach(None, move |content| {
+        // A result has left the queue. Acknowledge it before presenting the
+        // window, so a new press after it appears can queue the next read.
+        preview_worker.read_finished();
         if let Some(content) = content {
             let mut app_ref = preview_app.borrow_mut();
             if app_ref.is_none() {
                 if let Err(error) = preview::init_gtk(&config) {
                     eprintln!("waypin: {error}");
-                    preview_worker.read_finished();
                     return glib::ControlFlow::Continue;
                 }
                 let application = Application::new(None, Default::default());
                 if let Err(error) = application.register(gio::Cancellable::NONE) {
                     eprintln!("waypin: GTK application: {error}");
-                    preview_worker.read_finished();
                     return glib::ControlFlow::Continue;
                 }
                 let main_loop = preview_loop.clone();
@@ -112,7 +113,6 @@ pub fn run() -> u8 {
                 .expect("preview application was initialized");
             preview::show(app, &content, &config, &preview_worker, &image_bytes);
         }
-        preview_worker.read_finished();
         glib::ControlFlow::Continue
     });
     let shortcut_source = receiver.attach(None, {

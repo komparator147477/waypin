@@ -362,7 +362,7 @@ fn hold_keys(keysyms: &[u32], duration: std::time::Duration) {
 #[cfg(feature = "global-shortcuts")]
 fn preview_windows(pid: u32, expected: usize) -> Vec<u32> {
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState};
     let (conn, screen) = x11rb::connect(None).unwrap();
     let root = conn.setup().roots[screen].root;
     let atom = conn
@@ -380,6 +380,12 @@ fn preview_windows(pid: u32, expected: usize) -> Vec<u32> {
             .unwrap()
             .children
             .into_iter()
+            .filter(|&window| {
+                conn.get_window_attributes(window)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
+            })
             .filter(|&window| {
                 conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
                     .ok()
@@ -528,6 +534,7 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         .expect("failed to run a second daemon");
 
     let mut independent_windows = false;
+    let mut preview_counts = Vec::new();
     if pressed {
         use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
         fs::write(mock_bin_dir.path().join("xclip"),
@@ -535,9 +542,11 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         ).unwrap();
         press_keys(&[0xffe3, 0xffe1, 0xffc9]);
         let first = preview_windows(daemon.id(), 1);
+        preview_counts.push(first.len());
         if first.len() == 1 {
             press_keys(&[0xffe3, 0xffe1, 0xffc9]);
             let second = preview_windows(daemon.id(), 2);
+            preview_counts.push(second.len());
             if second.len() == 2 {
                 let (conn, _) = x11rb::connect(None).unwrap();
                 conn.set_input_focus(InputFocus::POINTER_ROOT, first[0], 0u32)
@@ -546,6 +555,7 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
                     .unwrap();
                 press_keys(&[0xff1b]); // Escape
                 let remaining = preview_windows(daemon.id(), 1);
+                preview_counts.push(remaining.len());
                 independent_windows = remaining.len() == 1 && remaining[0] != first[0];
             }
         }
@@ -581,7 +591,7 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
     assert!(conflict_ok, "a shortcut conflict was not reported");
     assert!(
         independent_windows,
-        "Escape did not close just the focused preview"
+        "expected 1, 2, then 1 preview after Escape, got {preview_counts:?}; stderr: {seen:?}"
     );
     let second_stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(second.status.code(), Some(0), "stderr: {second_stderr}");
