@@ -13,7 +13,9 @@ optdepends=(
   'xclip: for X11 sessions'
   'xdg-desktop-portal: global shortcut on KDE Plasma, GNOME and other portal desktops'
 )
-source=("git+https://github.com/komparator147477/waypin.git#branch=restoring")
+# Update this immutable source revision when preparing the next package.
+_commit=480ba7d3ca0850710d81eb0f27a07c7f1369ea8f
+source=("$pkgname::git+https://github.com/komparator147477/waypin.git#commit=$_commit")
 sha256sums=('SKIP')
 
 build() {

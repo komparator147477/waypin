@@ -635,11 +635,9 @@ fn inconsistent_utf8_target_retries_once_and_rejects_binary() {
 }
 
 #[test]
+#[ignore = "requires an isolated Wayland compositor"]
 fn wayland_preserves_clipboard_ownership() {
-    if std::env::var_os("WAYPIN_TEST_WAYLAND").is_none() {
-        eprintln!("skipping Wayland clipboard test without an isolated Wayland compositor");
-        return;
-    }
+    assert_eq!(std::env::var("WAYPIN_TEST_WAYLAND").as_deref(), Ok("1"));
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
     waypin_lib::copy_text_to_clipboard("hello from Wayland").unwrap();
     assert!(matches!(
