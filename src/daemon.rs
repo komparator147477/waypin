@@ -3,7 +3,10 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::Duration,
 };
 
@@ -63,12 +66,14 @@ pub fn run() -> u8 {
     let stop = gio::Cancellable::new();
     let listener_stop = stop.clone();
     let (finished, finished_rx) = mpsc::channel::<()>();
+    let previews_open = Arc::new(AtomicBool::new(false));
+    let listener_previews = previews_open.clone();
     let shortcut_thread = match std::thread::Builder::new()
         .name("waypin-shortcut".into())
         .spawn(move || {
             let on_pressed: shortcut::OnPressed = Arc::new(move || shortcut_worker.read());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                shortcut::supervise(on_pressed, &trigger, &listener_stop)
+                shortcut::supervise(on_pressed, &trigger, &listener_stop, &listener_previews)
             }));
             let event = outcome.unwrap_or_else(|_| {
                 shortcut::Ended::Retryable("shortcut listener panicked".into())
@@ -111,9 +116,17 @@ pub fn run() -> u8 {
                     eprintln!("waypin: GTK application: {error}");
                     return glib::ControlFlow::Continue;
                 }
+                // The listener keeps reconnecting while previews are open,
+                // because the daemon cannot exit for a restart until then.
+                let open = previews_open.clone();
+                application.connect_window_added(move |app, _| {
+                    open.store(!app.windows().is_empty(), Ordering::Relaxed);
+                });
+                let open = previews_open.clone();
                 let main_loop = preview_loop.clone();
                 let ended = preview_ended.clone();
                 application.connect_window_removed(move |app, _| {
+                    open.store(!app.windows().is_empty(), Ordering::Relaxed);
                     if ended.get() && app.windows().is_empty() {
                         main_loop.quit();
                     }

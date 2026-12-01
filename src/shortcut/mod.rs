@@ -6,6 +6,7 @@ mod x11;
 
 use std::cell::Cell;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,7 +67,14 @@ fn connect(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenError
     }
 }
 
-pub fn supervise(on_pressed: OnPressed, trigger: &Trigger, stop: &gio::Cancellable) -> Ended {
+/// `previews_open` keeps reconnecting past the retry limit: the daemon cannot
+/// exit for a systemd restart while a preview is open.
+pub fn supervise(
+    on_pressed: OnPressed,
+    trigger: &Trigger,
+    stop: &gio::Cancellable,
+    previews_open: &AtomicBool,
+) -> Ended {
     supervise_with(
         stop,
         |active| {
@@ -80,6 +88,7 @@ pub fn supervise(on_pressed: OnPressed, trigger: &Trigger, stop: &gio::Cancellab
             )
         },
         |delay| delay_or_stop(stop, delay),
+        || previews_open.load(Ordering::Relaxed),
     )
 }
 
@@ -87,6 +96,7 @@ fn supervise_with(
     stop: &gio::Cancellable,
     mut connect: impl FnMut(&Cell<Option<Instant>>) -> Result<(), ListenError>,
     mut delay: impl FnMut(Duration),
+    keep_retrying: impl Fn() -> bool,
 ) -> Ended {
     const MAX_RETRIES: u32 = 8;
     let mut ever_active = false;
@@ -113,13 +123,18 @@ fn supervise_with(
         {
             attempt = 0;
         }
-        if attempt == MAX_RETRIES {
-            return Ended::Retryable(format!("{reason}; reconnection attempts exhausted"));
+        if attempt >= MAX_RETRIES {
+            if !keep_retrying() {
+                return Ended::Retryable(format!("{reason}; reconnection attempts exhausted"));
+            }
+            if attempt == MAX_RETRIES {
+                eprintln!("waypin: keeping the shortcut connection alive while previews are open");
+            }
         }
         let backoff = Duration::from_millis(250 << attempt.min(5));
         eprintln!("waypin: shortcut connection failed ({reason}); reconnecting in {backoff:?}");
         delay(backoff);
-        attempt += 1;
+        attempt = attempt.saturating_add(1);
     }
     Ended::Stopped
 }
@@ -197,6 +212,7 @@ mod tests {
                 }
             },
             |duration| delays.push(duration),
+            || false,
         );
         assert!(matches!(outcome, Ended::Stopped));
         assert_eq!(
@@ -212,7 +228,8 @@ mod tests {
             supervise_with(
                 &stop,
                 |_| Err(ListenError::Cancelled),
-                |_| panic!("retried cancellation")
+                |_| panic!("retried cancellation"),
+                || false,
             ),
             Ended::Cancelled
         ));
@@ -220,7 +237,8 @@ mod tests {
             supervise_with(
                 &stop,
                 |_| Err(ListenError::Failed("configuration".into())),
-                |_| panic!("retried invalid config")
+                |_| panic!("retried invalid config"),
+                || false,
             ),
             Ended::Failed(_)
         ));
@@ -228,7 +246,8 @@ mod tests {
             supervise_with(
                 &stop,
                 |_| Err(ListenError::Unavailable("no backend".into())),
-                |_| panic!("retried unavailable startup")
+                |_| panic!("retried unavailable startup"),
+                || false,
             ),
             Ended::Unavailable(_)
         ));
@@ -241,9 +260,28 @@ mod tests {
             &gio::Cancellable::new(),
             |_| Err(ListenError::Transient("disconnected".into())),
             |d| delays.push(d),
+            || false,
         );
         assert!(matches!(outcome, Ended::Retryable(_)));
         assert_eq!(delays.len(), 8);
         assert_eq!(delays[7], Duration::from_secs(8));
+    }
+
+    #[test]
+    fn keeps_retrying_while_previews_are_open() {
+        let mut delays = Vec::new();
+        let checks = Cell::new(0);
+        let outcome = supervise_with(
+            &gio::Cancellable::new(),
+            |_| Err(ListenError::Transient("disconnected".into())),
+            |d| delays.push(d),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() <= 4
+            },
+        );
+        assert!(matches!(outcome, Ended::Retryable(_)));
+        assert_eq!(delays.len(), 12);
+        assert!(delays[7..].iter().all(|&d| d == Duration::from_secs(8)));
     }
 }
