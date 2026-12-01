@@ -50,10 +50,20 @@ pub fn listen(listener: &Listener<'_>, trigger: &Trigger) -> Result<(), ListenEr
                     context.iteration(true);
                 }
                 Some(event) if mapping_changed(&event) => {
-                    let next = grab_plan(&conn, trigger, keysym).map_err(|error| match error {
-                        ListenError::Unavailable(reason) => ListenError::Failed(reason),
-                        other => other,
-                    })?;
+                    // A keymap without the trigger (e.g. a single non-Latin
+                    // layout) pauses the grabs; a later map can restore them.
+                    let next = match grab_plan(&conn, trigger, keysym) {
+                        Err(ListenError::Unavailable(reason)) => {
+                            if grabs != Grabs::default() {
+                                eprintln!(
+                                    "waypin: {reason}; X11 shortcut paused until the keymap \
+                                     provides it again"
+                                );
+                            }
+                            Grabs::default()
+                        }
+                        result => result?,
+                    };
                     if next != grabs {
                         update_grabs(&conn, root, trigger, &grabs, &next)?;
                         grabs = next;
@@ -243,10 +253,12 @@ fn update_grabs(
             .check()
             .map_err(disconnected)?;
     }
-    eprintln!(
-        "waypin: listening for the X11 global shortcut {}",
-        trigger.to_portal_string()
-    );
+    if !next.keys.is_empty() {
+        eprintln!(
+            "waypin: listening for the X11 global shortcut {}",
+            trigger.to_portal_string()
+        );
+    }
     Ok(())
 }
 
