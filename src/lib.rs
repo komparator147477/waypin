@@ -1,7 +1,11 @@
-use std::path::PathBuf;
-use std::process::Command;
-
 use gtk::glib;
+
+pub mod clipboard;
+mod config;
+pub mod image;
+
+pub use clipboard::ClipboardBackend;
+pub use config::{config_dir, use_xwayland_for_on_top, Config, DisplayBackend};
 
 /// Desktop-entry / portal app id. The `.desktop` file must carry this name:
 /// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.
@@ -9,127 +13,6 @@ pub const APP_ID: &str = "io.github.komparator147477.waypin";
 
 /// Default global shortcut (XDG shortcut syntax).
 pub const DEFAULT_TRIGGER: &str = "CTRL+SHIFT+Print";
-
-/// `$XDG_CONFIG_HOME/waypin`, falling back to `~/.config/waypin`.
-pub fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|config| config.join("waypin"))
-}
-
-/// User settings from `$XDG_CONFIG_HOME/waypin/config` (INI syntax):
-///
-/// ```ini
-/// [preview]
-/// always-on-top=true
-/// copy-button=true
-///
-/// [shortcut]
-/// enabled=true
-/// trigger=CTRL+SHIFT+Print
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
-    /// Keep preview windows above other windows (default: true — it's a pin).
-    pub always_on_top: bool,
-    /// Show the "Copy to Clipboard" button in previews.
-    pub copy_button: bool,
-    /// Whether `--background` registers a global shortcut at all.
-    pub shortcut_enabled: bool,
-    /// Shortcut suggested to the portal and grabbed on X11.
-    pub shortcut_trigger: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            always_on_top: true,
-            copy_button: true,
-            shortcut_enabled: true,
-            shortcut_trigger: DEFAULT_TRIGGER.to_string(),
-        }
-    }
-}
-
-impl Config {
-    /// Parse the config file text. Missing keys keep their defaults; invalid
-    /// values are reported in the returned warnings and also keep the default.
-    pub fn parse(text: &str) -> Result<(Self, Vec<String>), String> {
-        let file = glib::KeyFile::new();
-        file.load_from_data(text, glib::KeyFileFlags::NONE)
-            .map_err(|e| e.to_string())?;
-        let mut config = Self::default();
-        let mut warnings = Vec::new();
-        let mut check = |group: &str, key: &str, result: Result<(), glib::Error>| {
-            if let Err(e) = result {
-                let missing = e.matches(glib::KeyFileError::KeyNotFound)
-                    || e.matches(glib::KeyFileError::GroupNotFound);
-                if !missing {
-                    warnings.push(format!("[{group}] {key}: {e}"));
-                }
-            }
-        };
-        check(
-            "preview",
-            "always-on-top",
-            file.boolean("preview", "always-on-top")
-                .map(|v| config.always_on_top = v),
-        );
-        check(
-            "preview",
-            "copy-button",
-            file.boolean("preview", "copy-button")
-                .map(|v| config.copy_button = v),
-        );
-        check(
-            "shortcut",
-            "enabled",
-            file.boolean("shortcut", "enabled")
-                .map(|v| config.shortcut_enabled = v),
-        );
-        check(
-            "shortcut",
-            "trigger",
-            file.string("shortcut", "trigger").map(|v| {
-                let v = v.trim();
-                if !v.is_empty() {
-                    config.shortcut_trigger = v.to_string();
-                }
-            }),
-        );
-        Ok((config, warnings))
-    }
-
-    /// Load the user config; a missing file means defaults. Problems are
-    /// printed to stderr and never fatal.
-    pub fn load() -> Self {
-        let Some(path) = config_dir().map(|dir| dir.join("config")) else {
-            return Self::default();
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(e) => {
-                eprintln!("waypin: {}: {e}", path.display());
-                return Self::default();
-            }
-        };
-        match Self::parse(&text) {
-            Ok((config, warnings)) => {
-                for warning in warnings {
-                    eprintln!("waypin: {}: {warning}", path.display());
-                }
-                config
-            }
-            Err(e) => {
-                eprintln!("waypin: {}: {e}", path.display());
-                Self::default()
-            }
-        }
-    }
-}
 
 /// Modifier keys of a shortcut.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -243,89 +126,8 @@ pub fn keysym_from_name(name: &str) -> Option<u32> {
     Some(keysym)
 }
 
-/// Whether GTK should run on XWayland so that keep-above works. GTK3 can't
-/// keep a native Wayland window on top, but KWin, Mutter and other X11 window
-/// managers honour `_NET_WM_STATE_ABOVE` for XWayland windows. Hyprland is
-/// left native: there a window rule pins the preview (see README).
-pub fn use_xwayland_for_on_top(
-    always_on_top: bool,
-    wayland: bool,
-    x11_display: bool,
-    hyprland: bool,
-) -> bool {
-    always_on_top && wayland && x11_display && !hyprland
-}
-
-/// The command-line tool used to read and write the clipboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipboardBackend {
-    /// `wl-paste` / `wl-copy` from wl-clipboard.
-    Wayland,
-    /// `xclip` on the X11 CLIPBOARD selection.
-    X11,
-}
-
-impl ClipboardBackend {
-    /// Wayland when `WAYLAND_DISPLAY` is set, X11 when only `DISPLAY` is.
-    pub fn detect() -> Self {
-        Self::from_env(
-            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
-            std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
-        )
-    }
-
-    pub fn from_env(wayland: bool, x11: bool) -> Self {
-        if x11 && !wayland {
-            Self::X11
-        } else {
-            Self::Wayland
-        }
-    }
-
-    /// The program this backend runs, for error messages.
-    pub fn tool(self) -> &'static str {
-        match self {
-            Self::Wayland => "wl-clipboard (wl-paste/wl-copy)",
-            Self::X11 => "xclip",
-        }
-    }
-
-    /// Command that prints the clipboard's MIME types / X11 targets, one per line.
-    pub fn list_types_args(self) -> Vec<&'static str> {
-        match self {
-            Self::Wayland => vec!["wl-paste", "--list-types"],
-            Self::X11 => vec!["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
-        }
-    }
-
-    /// Command that prints the clipboard content as `mime_type`, or as text.
-    pub fn read_args(self, mime_type: Option<&str>) -> Vec<&str> {
-        match (self, mime_type) {
-            (Self::Wayland, Some(mime)) => vec!["wl-paste", "--type", mime],
-            (Self::Wayland, None) => vec!["wl-paste", "--no-newline"],
-            (Self::X11, Some(mime)) => vec!["xclip", "-selection", "clipboard", "-t", mime, "-o"],
-            (Self::X11, None) => vec!["xclip", "-selection", "clipboard", "-o"],
-        }
-    }
-
-    /// Command that takes the new clipboard content on stdin.
-    pub fn write_args(self, mime_type: Option<&str>) -> Vec<&str> {
-        match (self, mime_type) {
-            (Self::Wayland, Some(mime)) => vec!["wl-copy", "--type", mime],
-            (Self::Wayland, None) => vec!["wl-copy"],
-            (Self::X11, Some(mime)) => vec!["xclip", "-selection", "clipboard", "-t", mime, "-i"],
-            (Self::X11, None) => vec!["xclip", "-selection", "clipboard", "-i"],
-        }
-    }
-}
-
 pub fn run_command(args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new(args[0]).args(&args[1..]).output().ok()?;
-    if output.status.success() {
-        Some(output.stdout)
-    } else {
-        None
-    }
+    clipboard::read_output(args, clipboard::MAX_PAYLOAD).ok()
 }
 
 pub fn has_mime_type(types: &str, mime: &str) -> bool {
@@ -333,14 +135,8 @@ pub fn has_mime_type(types: &str, mime: &str) -> bool {
 }
 
 pub fn detect_clipboard_content_type(types: &str) -> ClipboardContentType {
-    let is_image = has_mime_type(types, "image/png")
-        || has_mime_type(types, "image/jpeg")
-        || has_mime_type(types, "image/gif");
-    let is_text = has_mime_type(types, "text/plain")
-        || has_mime_type(types, "text/plain;charset=utf-8")
-        || has_mime_type(types, "UTF8_STRING")
-        || has_mime_type(types, "TEXT")
-        || has_mime_type(types, "STRING");
+    let is_image = get_image_format_from_types(types).is_some();
+    let is_text = get_text_format_from_types(types).is_some();
     let is_file = has_mime_type(types, "text/uri-list");
 
     if is_file {
@@ -360,6 +156,18 @@ pub enum ClipboardContentType {
     Image,
     File,
     Unsupported,
+}
+
+pub fn get_text_format_from_types(types: &str) -> Option<&'static str> {
+    [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "TEXT",
+        "STRING",
+    ]
+    .into_iter()
+    .find(|mime| has_mime_type(types, mime))
 }
 
 pub fn get_image_format_from_types(types: &str) -> Option<&'static str> {
@@ -391,34 +199,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 fn copy_to_clipboard(mime_type: Option<&str>, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let args = ClipboardBackend::detect().write_args(mime_type);
-    let program = args[0];
-    // xclip stays in the background to serve the selection; it must not hold
-    // on to our stdout/stderr.
-    let mut child = Command::new(program)
-        .args(&args[1..])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {program}: {e}"))?;
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(data)
-            .map_err(|e| format!("Failed to write clipboard data: {e}"))?;
-    }
-
-    let exit_status = child
-        .wait()
-        .map_err(|e| format!("Failed to wait for {program}: {e}"))?;
-
-    if exit_status.success() {
-        Ok(())
-    } else {
-        Err(format!("{program} command failed"))
-    }
+    clipboard::write_bytes(mime_type, &glib::Bytes::from(data)).map_err(|e| e.to_string())
 }
 
 /// Compute scaled dimensions for an image to fit within `max_w` x `max_h` while preserving
@@ -449,7 +230,7 @@ pub fn compute_scaled_dimensions(
     let new_h = (orig_h as f64 * scale).round() as i32;
 
     // Ensure we never return negative or zero sizes for valid inputs
-    (new_w.max(0), new_h.max(0))
+    (new_w.max(1), new_h.max(1))
 }
 
 /// Default size of an image preview window: the image fit inside
@@ -474,6 +255,54 @@ pub fn default_preview_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_explicit_backend_or_preserves_auto_preferences() {
+        for (value, expected) in [
+            ("auto", DisplayBackend::Auto),
+            ("wayland", DisplayBackend::Wayland),
+            ("top-wayland", DisplayBackend::TopWayland),
+            ("x11", DisplayBackend::X11),
+        ] {
+            let (config, warnings) = Config::parse(&format!("[preview]\nbackend={value}")).unwrap();
+            assert_eq!(config.backend, expected);
+            assert!(warnings.is_empty());
+        }
+        let (config, warnings) = Config::parse("[preview]\nbackend=invalid").unwrap();
+        assert_eq!(config.backend, DisplayBackend::Auto);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            config.backend.gdk_backends(true, true, true, false),
+            Some("x11,*")
+        );
+        assert_eq!(config.backend.gdk_backends(true, true, true, true), None);
+        assert_eq!(config.backend.gdk_backends(false, true, true, false), None);
+        assert_eq!(config.backend.gdk_backends(true, true, false, false), None);
+        assert_eq!(
+            DisplayBackend::Wayland.gdk_backends(true, true, true, false),
+            Some("wayland")
+        );
+        assert_eq!(
+            DisplayBackend::TopWayland.gdk_backends(false, true, true, false),
+            Some("wayland")
+        );
+        assert_eq!(
+            DisplayBackend::X11.gdk_backends(true, false, true, false),
+            Some("x11")
+        );
+    }
+
+    #[test]
+    fn extreme_aspect_ratios_keep_a_visible_pixel() {
+        assert_eq!(
+            compute_scaled_dimensions(32_767, 1, 100, 100, false),
+            (100, 1)
+        );
+        assert_eq!(
+            compute_scaled_dimensions(1, 32_767, 100, 100, false),
+            (1, 100)
+        );
+    }
 
     #[test]
     fn config_defaults_when_empty() {

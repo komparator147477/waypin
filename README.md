@@ -19,7 +19,7 @@
 yay -S waypin
 ```
 
-**Other distributions:** install Rust, the GTK 3 development files and
+**Other distributions:** install Rust, the GTK 3 and GTK Layer Shell development files, and
 wl-clipboard (plus `xclip` if you use X11), then:
 
 ```bash
@@ -33,11 +33,23 @@ Log in again afterwards. `sudo make uninstall` removes it.
 ## Usage
 
 Press **Ctrl+Shift+Print**: the clipboard's text or image opens in a small
-window that stays on top of other windows. Close it with Esc. Each press opens
+window that can stay on top of other windows. Close it with Esc. Each press opens
 another window, so you can pin several things at once. **Copy to Clipboard**
 puts the content back into the clipboard.
 
-You can also just run `waypin`: it shows the current clipboard once.
+You can also run `waypin` to show the current clipboard once. Each clipboard
+command has three seconds to respond. Waypin accepts up to 32 MiB per image, 1 MiB per text item, and 64 KiB for
+the list of offered formats. Images can have up to 16,777,216 pixels and
+32,767 pixels on either axis. Animated GIFs display their first frame, and
+Copy to Clipboard restores the original GIF. Up to eight previews can be
+open, with a combined 128 MiB budget for retained image data. These limits
+allow typical screenshots up to 5K while bounding memory and keeping large
+text selections from slowing down the editor.
+
+Waypin supports plain text and PNG, JPEG, and GIF images. It ignores file
+lists. If the clipboard changes during a read, Waypin can retry once when
+it detects a format change or inconsistent data. A new clipboard item that
+offers the same format may be indistinguishable from the old one.
 
 ## Setup
 
@@ -80,8 +92,10 @@ your session; it listens for Ctrl+Shift+Print. In an X11 session waypin needs
 
 ```ini
 [preview]
-# Keep previews above other windows.
+# Request that previews stay above other windows.
 always-on-top=true
+# Preview backend: auto, x11, wayland, or top-wayland.
+backend=auto
 # Show the Copy to Clipboard button.
 copy-button=true
 
@@ -95,8 +109,22 @@ trigger=CTRL+SHIFT+Print
 
 Log in again (or restart `waypin --background`) after changing it.
 
-With `always-on-top=false` previews are ordinary windows, which can look
-sharper with fractional display scaling.
+With `backend=auto`, Waypin uses your session's display and prefers XWayland
+when it is available and `always-on-top=true`. On Hyprland it stays on native
+Wayland so the window rule above can pin the preview. Use `backend=wayland`
+or `backend=x11` to require a particular display backend. This only changes
+the preview windows.
+
+GTK3 cannot keep native Wayland windows above others on its own. Use a
+compositor window rule when supported. Native Wayland can render more
+sharply under fractional display scaling than XWayland.
+
+Set `backend=top-wayland` to try an always-on-top native Wayland preview
+on desktops that support Layer Shell, such as Budgie with labwc. Drag the
+titlebar to move the preview within its screen. It follows your system’s
+light or dark preference. Close it with the titlebar
+button or press Esc while it has focus. On a compositor without Layer
+Shell, Waypin opens a regular Wayland preview.
 
 ## Look
 

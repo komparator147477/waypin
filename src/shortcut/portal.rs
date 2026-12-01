@@ -1,247 +1,498 @@
-//! Global shortcut through xdg-desktop-portal's `GlobalShortcuts` interface
-//! (KDE Plasma, GNOME, Hyprland with xdph, …), over gio's D-Bus — no extra crates.
-//!
-//! What makes it work for a non-sandboxed app (tested on KDE Plasma 6.8 and
-//! Hyprland + xdph):
-//! - The app id must name an installed `.desktop` file (`io.github.komparator147477.waypin.desktop`),
-//!   or `Registry.Register` fails with "App info not found" and `CreateSession`
-//!   with "An app id is required".
-//! - Subscribe to each request's `Response` *before* making the call.
-//! - Keep the D-Bus connection open: the portal session, and with it the
-//!   shortcut, ends when the connection closes.
-//! - Call `BindShortcuts` in every new session, even when `ListShortcuts`
-//!   already returns the shortcut: on KDE a session that only lists it never
-//!   receives `Activated` (the kglobalaccel component stays inactive).
-//! - KDE asks the user to confirm the shortcut the first time (and lets them
-//!   pick another key); `BindShortcuts` blocks until they answer.
+//! XDG GlobalShortcuts over GIO D-Bus. Follow the portal's Request and
+//! Session conventions, including subscribing before issuing a request.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-use gtk::gio;
+use gtk::gio::{self, prelude::*};
 use gtk::glib::{self, variant::ObjectPath, ToVariant, Variant};
 
-use super::{ListenError, OnPressed};
+use super::{wake_on_cancel, ListenError, Listener};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const GLOBAL_SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
 const REGISTRY: &str = "org.freedesktop.host.portal.Registry";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const DBUS: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const SHORTCUT_ID: &str = "toggle";
+const CALL_TIMEOUT_MS: i32 = 5_000;
+const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+// BindShortcuts may open a confirmation dialog (KDE asks on first use).
+// Wait for the user however long it takes: a timeout would end the daemon
+// while the dialog is still open.
+const BIND_TIMEOUT: Option<Duration> = None;
 
-/// Block, calling `on_pressed` on every activation. `Unavailable` when there's
-/// no session bus or no portal backend implementing GlobalShortcuts.
-pub fn listen(on_pressed: OnPressed, trigger: &str) -> Result<(), ListenError> {
-    // Signal callbacks run on the thread-default context of the subscriber,
-    // so this thread gets its own context and iterates it.
+type Dict = HashMap<String, Variant>;
+type Response = (u32, Dict);
+
+pub fn listen(listener: &Listener<'_>, trigger: &str) -> Result<(), ListenError> {
     let context = glib::MainContext::new();
+    let _cancel = wake_on_cancel(listener.stop, &context);
     context
-        .with_thread_default(|| Session::open()?.run(&context, on_pressed, trigger))
+        .with_thread_default(|| {
+            let address =
+                gio::dbus_address_get_for_bus_sync(gio::BusType::Session, Some(listener.stop))
+                    .map_err(|e| ListenError::Unavailable(format!("no D-Bus session bus ({e})")))?;
+            let session = Session::open(&address, listener.stop)?;
+            session.run(&context, listener, trigger, CREATE_TIMEOUT, BIND_TIMEOUT)
+        })
         .map_err(|e| ListenError::Failed(format!("main context: {e}")))?
 }
 
-/// A portal request's `Response`: (code, results).
-type Response = (u32, HashMap<String, Variant>);
+struct Subscription<'a>(&'a gio::DBusConnection, Option<gio::SignalSubscriptionId>);
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.0.signal_unsubscribe(self.1.take().unwrap());
+    }
+}
 
 struct Session {
     bus: gio::DBusConnection,
-    /// `:1.42` → `1_42`, the sender part of request object paths.
+    owner: String,
     sender: String,
+    lost: gio::Cancellable,
+    stop: gio::Cancellable,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.bus.is_closed() {
+            if let Err(error) = self.bus.close_sync(gio::Cancellable::NONE) {
+                eprintln!("waypin: could not close portal D-Bus connection: {error}");
+            }
+        }
+    }
 }
 
 impl Session {
-    fn open() -> Result<Self, ListenError> {
-        let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
-            .map_err(|e| ListenError::Unavailable(format!("no D-Bus session bus ({e})")))?;
+    fn open(address: &str, stop: &gio::Cancellable) -> Result<Self, ListenError> {
+        // A dedicated bus connection avoids GLib exiting the entire process
+        // on disconnect and gives every reconnect its own portal sessions.
+        let bus = gio::DBusConnection::for_address_sync(
+            address,
+            gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+            None,
+            Some(stop),
+        )
+        .map_err(|e| ListenError::Unavailable(format!("no D-Bus session bus ({e})")))?;
+        bus.set_exit_on_close(false);
         let sender = bus
             .unique_name()
-            .map(|n| n.trim_start_matches(':').replace('.', "_"))
+            .map(|name| name.trim_start_matches(':').replace('.', "_"))
             .ok_or_else(|| ListenError::Failed("D-Bus connection has no unique name".into()))?;
-        let session = Self { bus, sender };
-        let version = session
-            .call(
-                "org.freedesktop.DBus.Properties",
-                "Get",
-                &(GLOBAL_SHORTCUTS, "version").to_variant(),
-            )
-            .map_err(|e| {
-                ListenError::Unavailable(format!("no portal GlobalShortcuts backend ({e})"))
-            })?;
-        eprintln!(
-            "waypin: portal GlobalShortcuts version {}",
-            version.child_value(0).as_variant().map_or_else(
-                || "?".to_string(),
-                |v| v.get::<u32>().map_or("?".into(), |v| v.to_string())
-            )
-        );
-        Ok(session)
-    }
-
-    fn call(&self, interface: &str, method: &str, args: &Variant) -> Result<Variant, glib::Error> {
-        self.bus.call_sync(
+        // A property call on the well-known name allows D-Bus activation.
+        bus.call_sync(
             Some(PORTAL),
             PORTAL_PATH,
-            interface,
-            method,
-            Some(args),
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&(GLOBAL_SHORTCUTS, "version").to_variant()),
             None,
             gio::DBusCallFlags::NONE,
-            -1,
-            None::<&gio::Cancellable>,
+            CALL_TIMEOUT_MS,
+            Some(stop),
+        )
+        .map_err(|error| probe_error(&error))?;
+        let lost = gio::Cancellable::new();
+        let disconnected = lost.clone();
+        bus.connect_closed(move |_, _, _| disconnected.cancel());
+        Ok(Self {
+            bus,
+            owner: String::new(),
+            sender,
+            lost,
+            stop: stop.clone(),
+        })
+    }
+
+    fn call(
+        &self,
+        path: &str,
+        interface: &str,
+        method: &str,
+        args: Option<&Variant>,
+    ) -> Result<Variant, glib::Error> {
+        self.bus.call_sync(
+            Some(&self.owner),
+            path,
+            interface,
+            method,
+            args,
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            CALL_TIMEOUT_MS,
+            Some(&self.stop),
         )
     }
 
-    /// Make a portal request and wait for its `Response`; returns the results
-    /// on success (response code 0).
+    fn close(&self, path: &str, interface: &str) {
+        if self.bus.is_closed() || self.lost.is_cancelled() {
+            return;
+        }
+        if let Err(error) = self.bus.call_sync(
+            Some(&self.owner),
+            path,
+            interface,
+            "Close",
+            None,
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            1_000,
+            gio::Cancellable::NONE,
+        ) {
+            // Completed requests and sessions closed by the service have
+            // already been removed.
+            if !matches!(remote_code(&error), Some("UnknownMethod" | "UnknownObject")) {
+                eprintln!("waypin: portal {interface}.Close: {error}");
+            }
+        }
+    }
+
     fn request(
         &self,
         context: &glib::MainContext,
+        closed: &Cell<bool>,
         method: &str,
+        timeout: Option<Duration>,
         build_args: impl FnOnce(&str) -> Variant,
-    ) -> Result<HashMap<String, Variant>, ListenError> {
+    ) -> Result<Dict, ListenError> {
         let token = new_token();
-        let path = format!("{PORTAL_PATH}/request/{}/{token}", self.sender);
-        let response: Rc<RefCell<Option<Response>>> = Rc::default();
-        let response_in_cb = response.clone();
-        let subscription = self.bus.signal_subscribe(
-            Some(PORTAL),
-            Some("org.freedesktop.portal.Request"),
-            Some("Response"),
-            Some(&path),
-            None,
-            gio::DBusSignalFlags::NONE,
-            move |_, _, _, _, _, params| {
-                *response_in_cb.borrow_mut() = params.get::<Response>();
-            },
+        let path = Rc::new(RefCell::new(self.path("request", &token)));
+        let response: Rc<RefCell<Option<Option<Response>>>> = Rc::default();
+        let _subscription = Subscription(
+            &self.bus,
+            Some(self.bus.signal_subscribe(
+                Some(&self.owner),
+                Some(REQUEST),
+                Some("Response"),
+                None,
+                None,
+                gio::DBusSignalFlags::NONE,
+                {
+                    let response = response.clone();
+                    let path = path.clone();
+                    move |_, _, signal_path, _, _, params| {
+                        if signal_path == path.borrow().as_str() {
+                            *response.borrow_mut() = Some(params.get());
+                        }
+                    }
+                },
+            )),
         );
-        let result = self.call(GLOBAL_SHORTCUTS, method, &build_args(&token));
-        if let Err(e) = result {
-            self.bus.signal_unsubscribe(subscription);
-            return Err(ListenError::Failed(format!("{method}: {e}")));
-        }
-        // No timeout: KDE's BindShortcuts waits for the user's confirmation.
-        while response.borrow().is_none() {
+        let result = self.call(
+            PORTAL_PATH,
+            GLOBAL_SHORTCUTS,
+            method,
+            Some(&build_args(&token)),
+        );
+        let handle = match result {
+            Ok(reply) => reply
+                .get::<(ObjectPath,)>()
+                .ok_or_else(|| ListenError::Failed(format!("{method}: invalid request handle"))),
+            Err(error) => Err(call_error(method, &error)),
+        };
+        let handle = match handle {
+            Ok((handle,)) => handle,
+            Err(error) => {
+                self.close(path.borrow().as_str(), REQUEST);
+                return Err(error);
+            }
+        };
+        // Modern portals use the token-derived path. Older implementations
+        // can return another path. Callbacks queued during call_sync only run
+        // once this context is iterated, after we have the returned path.
+        *path.borrow_mut() = handle.as_str().to_owned();
+        let timer = timeout.map(|timeout| {
+            let timer = glib::timeout_source_new(timeout, None, glib::Priority::DEFAULT, || {
+                glib::ControlFlow::Break
+            });
+            timer.attach(Some(context));
+            timer
+        });
+        let expired = || timer.as_ref().is_some_and(|timer| timer.is_destroyed());
+        while !self.interrupted(closed) && !expired() && response.borrow().is_none() {
             context.iteration(true);
         }
-        self.bus.signal_unsubscribe(subscription);
-        let (code, results) = response.take().expect("loop ends with a response");
-        match code {
-            0 => Ok(results),
-            1 => Err(ListenError::Failed(format!(
-                "{method}: cancelled by the user"
+        let expired = expired();
+        if let Some(timer) = timer {
+            timer.destroy();
+        }
+
+        if self.interrupted(closed) || expired {
+            self.close(handle.as_str(), REQUEST);
+            return if self.interrupted(closed) {
+                self.interruption(closed)
+            } else {
+                // Only noninteractive requests have a deadline; they may retry.
+                Err(ListenError::Transient(format!(
+                    "portal {method}: no response before timeout"
+                )))
+            };
+        }
+        match response.take().flatten() {
+            Some((0, results)) => Ok(results),
+            Some((1, _)) => Err(ListenError::Cancelled),
+            Some((code, _)) => Err(ListenError::Failed(format!(
+                "portal {method}: failed (code {code})"
             ))),
-            _ => Err(ListenError::Failed(format!(
-                "{method}: failed (code {code})"
+            None => Err(ListenError::Failed(format!(
+                "portal {method}: invalid Response signal"
             ))),
+        }
+    }
+
+    fn path(&self, kind: &str, token: &str) -> String {
+        format!("{PORTAL_PATH}/{kind}/{}/{token}", self.sender)
+    }
+
+    fn interrupted(&self, closed: &Cell<bool>) -> bool {
+        self.stop.is_cancelled() || self.lost.is_cancelled() || self.bus.is_closed() || closed.get()
+    }
+
+    fn interruption<T>(&self, closed: &Cell<bool>) -> Result<T, ListenError> {
+        if self.stop.is_cancelled() {
+            Err(ListenError::Cancelled)
+        } else if closed.get() {
+            Err(ListenError::Transient(
+                "the portal closed the shortcut session".into(),
+            ))
+        } else {
+            Err(ListenError::Transient(
+                "the portal service or D-Bus connection disappeared".into(),
+            ))
         }
     }
 
     fn run(
-        self,
+        mut self,
         context: &glib::MainContext,
-        on_pressed: OnPressed,
+        listener: &Listener<'_>,
         trigger: &str,
+        create_timeout: Duration,
+        bind_timeout: Option<Duration>,
     ) -> Result<(), ListenError> {
-        // Tell the portal who we are (xdg-desktop-portal ≥ 1.19). Failing here
-        // is not fatal by itself: under systemd the app id can also come from
-        // the unit name of an XDG autostart entry.
+        let owner = Rc::new(RefCell::new(String::new()));
+        let _owner_subscription = Subscription(
+            &self.bus,
+            Some(self.bus.signal_subscribe(
+                Some(DBUS),
+                Some(DBUS),
+                Some("NameOwnerChanged"),
+                Some(DBUS_PATH),
+                Some(PORTAL),
+                gio::DBusSignalFlags::NONE,
+                {
+                    let owner = owner.clone();
+                    let lost = self.lost.clone();
+                    move |_, _, _, _, _, params| {
+                        if let Some((_, previous, _)) = params.get::<(String, String, String)>() {
+                            if !previous.is_empty() && previous == *owner.borrow() {
+                                lost.cancel();
+                            }
+                        }
+                    }
+                },
+            )),
+        );
+        self.owner = self
+            .bus
+            .call_sync(
+                Some(DBUS),
+                DBUS_PATH,
+                DBUS,
+                "GetNameOwner",
+                Some(&(PORTAL,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+                Some(&self.stop),
+            )
+            .map_err(|e| call_error("GetNameOwner", &e))?
+            .get::<(String,)>()
+            .ok_or_else(|| ListenError::Failed("portal returned an invalid bus owner".into()))?
+            .0;
+        owner.replace(self.owner.clone());
+        let _lost = wake_on_cancel(&self.lost, context);
+
+        // Portal app identification depends on the installed desktop entry.
+        // Some portals identify an XDG-autostarted process by its systemd unit.
         if let Err(e) = self.call(
+            PORTAL_PATH,
             REGISTRY,
             "Register",
-            &(waypin_lib::APP_ID, vardict()).to_variant(),
+            Some(&(waypin_lib::APP_ID, Dict::new()).to_variant()),
         ) {
             eprintln!("waypin: portal Registry.Register: {e}");
         }
 
         let session_token = new_token();
-        let results = self.request(context, "CreateSession", |token| {
-            (dict([
-                ("handle_token", token.to_variant()),
-                ("session_handle_token", session_token.to_variant()),
-            ]),)
-                .to_variant()
-        })?;
-        let session_path = results
-            .get("session_handle")
-            .and_then(|v| v.str().map(str::to_owned))
-            .ok_or_else(|| ListenError::Failed("CreateSession: no session_handle".into()))?;
-        let session = ObjectPath::try_from(session_path.clone())
-            .map_err(|e| ListenError::Failed(format!("CreateSession: {e}")))?;
-
-        let shortcuts = vec![(
-            SHORTCUT_ID,
-            dict([
-                ("description", "Show clipboard preview".to_variant()),
-                ("preferred_trigger", trigger.to_variant()),
-            ]),
-        )];
-        self.request(context, "BindShortcuts", |token| {
-            (
-                &session,
-                shortcuts,
-                "",
-                dict([("handle_token", token.to_variant())]),
-            )
-                .to_variant()
-        })?;
-        eprintln!("waypin: listening for the portal global shortcut (suggested {trigger})");
-
-        let closed = Rc::new(std::cell::Cell::new(false));
-        let closed_in_cb = closed.clone();
-        let _closed_subscription = self.bus.signal_subscribe(
-            Some(PORTAL),
-            Some("org.freedesktop.portal.Session"),
-            Some("Closed"),
-            Some(&session_path),
-            None,
-            gio::DBusSignalFlags::NONE,
-            move |_, _, _, _, _, _| closed_in_cb.set(true),
+        let session_path = Rc::new(RefCell::new(self.path("session", &session_token)));
+        let closed = Rc::new(Cell::new(false));
+        let _closed_subscription = Subscription(
+            &self.bus,
+            Some(self.bus.signal_subscribe(
+                Some(&self.owner),
+                Some(SESSION),
+                Some("Closed"),
+                None,
+                None,
+                gio::DBusSignalFlags::NONE,
+                {
+                    let closed = closed.clone();
+                    let path = session_path.clone();
+                    move |_, _, signal_path, _, _, _| {
+                        if signal_path == path.borrow().as_str() {
+                            closed.set(true);
+                        }
+                    }
+                },
+            )),
         );
-        let session_for_cb = session_path.clone();
-        let _activated_subscription = self.bus.signal_subscribe(
-            Some(PORTAL),
-            Some(GLOBAL_SHORTCUTS),
-            Some("Activated"),
-            Some(PORTAL_PATH),
-            None,
-            gio::DBusSignalFlags::NONE,
-            move |_, _, _, _, _, params| {
-                // (session_handle, shortcut_id, timestamp, options). Only
-                // Activated: invoking a KDE shortcut over D-Bus sends no Deactivated.
-                let session = params.child_value(0);
-                let id = params.child_value(1);
-                if session.str() == Some(&session_for_cb) && id.str() == Some(SHORTCUT_ID) {
-                    on_pressed();
-                }
-            },
-        );
-        while !closed.get() {
-            context.iteration(true);
+        let result = (|| {
+            let results = self.request(
+                context,
+                &closed,
+                "CreateSession",
+                Some(create_timeout),
+                |token| {
+                    (dict([
+                        ("handle_token", token.to_variant()),
+                        ("session_handle_token", session_token.to_variant()),
+                    ]),)
+                        .to_variant()
+                },
+            )?;
+            // The portal spec documents a historical string type for this
+            // result; accept an object path too, validating either value.
+            let session = results
+                .get("session_handle")
+                .and_then(Variant::str)
+                .and_then(|value| ObjectPath::try_from(value).ok())
+                .ok_or_else(|| {
+                    ListenError::Failed("CreateSession: no valid session_handle".into())
+                })?;
+            *session_path.borrow_mut() = session.as_str().to_owned();
+            let on_pressed = listener.on_pressed.clone();
+            let armed = Rc::new(Cell::new(false));
+            let _activated = Subscription(
+                &self.bus,
+                Some(self.bus.signal_subscribe(
+                    Some(&self.owner),
+                    Some(GLOBAL_SHORTCUTS),
+                    Some("Activated"),
+                    Some(PORTAL_PATH),
+                    None,
+                    gio::DBusSignalFlags::NONE,
+                    {
+                        let session = session.clone();
+                        let armed = armed.clone();
+                        move |_, _, _, _, _, params| {
+                            if let Some((path, id, _, _)) =
+                                params.get::<(ObjectPath, String, u64, Dict)>()
+                            {
+                                if armed.get() && path == session && id == SHORTCUT_ID {
+                                    on_pressed();
+                                }
+                            }
+                        }
+                    },
+                )),
+            );
+            let shortcuts = vec![(
+                SHORTCUT_ID,
+                dict([
+                    ("description", "Show clipboard preview".to_variant()),
+                    ("preferred_trigger", trigger.to_variant()),
+                ]),
+            )];
+            // Bind on every new session to activate existing KDE bindings.
+            self.request(context, &closed, "BindShortcuts", bind_timeout, |token| {
+                (
+                    &session,
+                    shortcuts,
+                    "",
+                    dict([("handle_token", token.to_variant())]),
+                )
+                    .to_variant()
+            })?;
+            armed.set(true);
+            listener.active();
+            eprintln!("waypin: listening for the portal global shortcut (suggested {trigger})");
+            while !self.interrupted(&closed) {
+                context.iteration(true);
+            }
+            self.interruption(&closed)
+        })();
+        if !closed.get() {
+            self.close(session_path.borrow().as_str(), SESSION);
         }
-        Err(ListenError::Failed(
-            "the portal closed the shortcut session".into(),
-        ))
+        result
     }
 }
 
-fn vardict() -> HashMap<String, Variant> {
-    HashMap::new()
+fn call_error(method: &str, error: &glib::Error) -> ListenError {
+    let message = format!("portal {method}: {error}");
+    if matches!(
+        remote_code(error),
+        Some("Disconnected" | "NameHasNoOwner" | "NoReply" | "Timeout" | "ServiceUnknown")
+    ) || error.matches(gio::IOErrorEnum::TimedOut)
+        || error.matches(gio::IOErrorEnum::Closed)
+        || error.matches(gio::IOErrorEnum::BrokenPipe)
+    {
+        ListenError::Transient(message)
+    } else {
+        ListenError::Failed(message)
+    }
 }
 
-fn dict<const N: usize>(entries: [(&str, Variant); N]) -> HashMap<String, Variant> {
+// gio 0.18 does not expose GDBusError. GLib prefixes remote errors with
+// the untranslated D-Bus error name.
+/// Classifies a failed GlobalShortcuts version probe. A session without a
+/// portal, or whose portal lacks GlobalShortcuts, has no portal shortcut and
+/// the daemon exits 0. A portal that is installed but cannot be started right
+/// now (being restarted, masked, crashing during activation) is transient, so
+/// the daemon retries and, once retries run out, exits for systemd to restart.
+fn probe_error(error: &glib::Error) -> ListenError {
+    let unavailable =
+        || ListenError::Unavailable(format!("no portal GlobalShortcuts backend ({error})"));
+    match remote_code(error) {
+        Some("NameHasNoOwner" | "NoReply" | "Timeout" | "Disconnected") => {
+            ListenError::Transient(format!("the portal could not be started ({error})"))
+        }
+        Some(code) if code.starts_with("Spawn.") => {
+            ListenError::Transient(format!("the portal could not be started ({error})"))
+        }
+        Some(_) => unavailable(),
+        None if error.matches(gio::IOErrorEnum::TimedOut) => call_error("version", error),
+        None => unavailable(),
+    }
+}
+
+fn remote_code(error: &glib::Error) -> Option<&str> {
+    error
+        .message()
+        .strip_prefix("GDBus.Error:org.freedesktop.DBus.Error.")?
+        .split_once(':')
+        .map(|(name, _)| name)
+}
+
+fn dict<const N: usize>(entries: [(&str, Variant); N]) -> Dict {
     entries
         .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
+        .map(|(key, value)| (key.to_owned(), value))
         .collect()
 }
 
 fn new_token() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    format!(
-        "waypin_{}_{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
+    format!("waypin_{}", glib::uuid_string_random().replace('-', "_"))
 }
+
+#[cfg(test)]
+mod tests;

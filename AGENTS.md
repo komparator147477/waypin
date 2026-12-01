@@ -8,48 +8,39 @@ Compact guidance for OpenCode sessions working in this repo.
 
 ## System dependencies (required at build and runtime)
 
-GTK3, gdk-pixbuf-2.0, `wl-clipboard` (provides `wl-paste`/`wl-copy`), `xclip` on X11.
+GTK3, gdk-pixbuf-2.0, gtk-layer-shell (default-enabled `top-wayland` feature), `wl-clipboard` (provides `wl-paste`/`wl-copy`), `xclip` on X11.
 
-- Debian/Ubuntu: `sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev wl-clipboard xclip xvfb`
-- Arch: `sudo pacman -S gtk3 gdk-pixbuf2 wl-clipboard pkg-config`
+- Debian/Ubuntu: `sudo apt-get install -y libgtk-3-dev libgdk-pixbuf-2.0-dev libgtk-layer-shell-dev wl-clipboard xclip xvfb dbus-daemon`
+- Arch: `sudo pacman -S gtk3 gdk-pixbuf2 gtk-layer-shell wl-clipboard pkg-config`
 
 Build will fail at the `system-deps` / `pkg-config` step without the GTK3 dev packages.
 
 ## Commands
 
-- Build: `cargo build` (debug) / `cargo build --release`
-- The `global-shortcuts` feature (the `--background` daemon) is **on by default** (pulls in `wayland-client`/`wayland-backend`/`wayland-scanner`/`x11rb`). Build without it: `cargo build --no-default-features`.
-- Run: `cargo run` (one-shot, no args — read clipboard once, show one window, exit on close).
-- Run the background daemon: `cargo run -- --background`.
-- Unit tests (no display needed): `cargo test --lib`
-- Integration tests (some need an X display): `xvfb-run -a cargo test --test integration_tests`
-- Only GTK-display-gated tests require the `gui-tests` feature: `cargo test --features gui-tests` — and only run when `DISPLAY` or `WAYLAND_DISPLAY` is set (tests self-skip otherwise).
-- Full local verification mirroring CI: `cargo test --lib && xvfb-run -a cargo test --test integration_tests && cargo build --release && cargo build --no-default-features && cargo fmt --check && cargo clippy --all-targets -- -D warnings`
-
-CI runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+- Build: `cargo build --locked` or `cargo build --locked --release`.
+- Global shortcuts and the experimental Wayland overlay are enabled at build time by default. Use `cargo build --locked --no-default-features` for a one-shot-only binary.
+- Run: `cargo run` opens the clipboard once, and `cargo run -- --background` starts the shortcut daemon.
+- Unit tests: `cargo test --locked --lib`.
+- Headless integration and mocked portal tests: `env -u WAYLAND_DISPLAY WAYPIN_TEST_XVFB=1 xvfb-run -a timeout 6m cargo test --locked --all-features`. Enable the Xvfb flag only on an isolated display because the test temporarily remaps a key.
+- In an isolated Wayland session, run `WAYPIN_TEST_WAYLAND=1 cargo test --locked --test integration_tests wayland_preserves_clipboard_ownership -- --ignored` to verify the real `wl-copy` owner.
+- CI also tests with `--no-default-features` and runs `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo +1.89.0 check --locked --all-targets`.
 
 ## Non-obvious facts
 
 - `README.md` and `waypin.install` are for users: what to press and what to set up, nothing about internals, debugging history or env variables. Put developer details here instead. The package installs the README as `/usr/share/doc/waypin/README.md`.
 - Default shortcut: `waypin_lib::DEFAULT_TRIGGER` = `CTRL+SHIFT+Print`; keep README, `waypin.install` and usage text in sync with it. On KDE/GNOME the portal keeps the user's binding once confirmed, so changing the default only affects new installs.
 
-- All files under `tests/` are separate integration-test targets. `tests/clipboard_mock.rs` is **not** a helper imported by `integration_tests.rs` — running `cargo test` will compile and run its internal `mod tests` as a standalone suite.
-- `[profile.test]` sets `opt-level = 1` — debug tests are partially optimized; don't be surprised by slower compile times.
-- The binary **no longer** force-sets `GDK_BACKEND=x11` (was `src/main.rs:203`, removed when the global-shortcut daemon landed). GTK autodetects Wayland/X11. CI's xvfb-only env has no `WAYLAND_DISPLAY` and no `wayland-*` socket in `XDG_RUNTIME_DIR`, so it falls back to X11 cleanly. On a developer Workland machine, `test_empty_clipboard_handling` may fail because `wl-paste` finds the live `wayland-0` socket via `XDG_RUNTIME_DIR` even with `WAYLAND_DISPLAY` unset — run with `XDG_RUNTIME_DIR` pointed at an empty dir to reproduce CI locally.
-- `make && sudo make install` installs from source (`PREFIX`, `SYSCONFDIR`, `DESTDIR`, `TARGET_DIR`); `PKGBUILD` calls the same `make`/`make install`, so the file list lives only in the `Makefile`. `rust-version` is 1.89 (`File::try_lock`).
-- The AUR package `waypin` is maintained by `xxanqw` and builds whatever is on `restoring` with its own PKGBUILD; changes to features or installed files must be mirrored there.
-- `PKGBUILD` builds from the `restoring` git branch with `--locked` (default features); keep `Cargo.toml`, `Cargo.lock` and `pkgver` in sync. It installs `data/io.github.komparator147477.waypin.desktop` to `/usr/share/applications/`, `data/io.github.komparator147477.waypin-autostart.desktop` to `/etc/xdg/autostart/io.github.komparator147477.waypin.desktop` (same file name on purpose), and `systemd/waypin.service`.
+- Each Rust file under `tests/` is a standalone integration-test target. `[profile.test]` sets `opt-level = 1`, so test builds can take longer than debug builds.
+- `make && sudo make install` installs from source (`PREFIX`, `SYSCONFDIR`, `DESTDIR`, `TARGET_DIR`). The in-repo PKGBUILD uses the same Makefile and pins an immutable Git commit. Keep its `pkgver`, `Cargo.toml`, and `Cargo.lock` in sync. The minimum Rust version is 1.89 (`File::try_lock`).
+- The separate AUR `waypin` package is maintained by `xxanqw` and builds `restoring` with its own PKGBUILD. Changes to installed files or feature flags may require updates there. The two installed desktop entries intentionally share the same basename so the portal can recognize an autostarted Waypin instance.
 - **The portal needs the desktop entry.** Without `io.github.komparator147477.waypin.desktop` installed, `host.portal.Registry.Register` fails with "App info not found" and `GlobalShortcuts.CreateSession` with "An app id is required". This is why earlier portal attempts never worked. App id: `waypin_lib::APP_ID`. Window class stays `waypin` (GTK `Application` has no id) so existing compositor rules keep matching.
 - The X11 daemon test (`x11_background_daemon_reacts_to_its_shortcut`) needs a real X server (xvfb) and skips inside a Wayland session: XWayland only receives key events while one of its own windows is focused, so XTEST presses get lost (it passed or failed depending on focus).
 - CI listens on `main`, `develop`, and `restoring` (push) and `main`/`restoring` (PR). Active development happens on `restoring`.
 
 ## Architecture notes
 
-- `src/lib.rs` contains pure logic (`has_mime_type`, `detect_clipboard_content_type`, `get_image_format_from_types`, `copy_image_to_clipboard`, `compute_scaled_dimensions`, `Config`, `Trigger`, `use_xwayland_for_on_top`) plus its unit tests. Prefer adding new testable logic here rather than to `main.rs`.
-- `src/main.rs` is GUI + process orchestration. Two runtime modes:
-  - **One-shot** (no args): `run_one_shot()` calls `gtk::init()` immediately, builds a `gtk::Application`, fires `activate` once which calls `show_clipboard(&app)`, and quits when the last window closes (`connect_shutdown` + `windows().is_empty()`).
-  - **Background** (`--background`): `run_background()` loads the config, takes a single-instance lock (`$XDG_RUNTIME_DIR/waypin-background.lock`) and spawns a worker thread running `shortcut::listen`, which tries backends in order — Wayland session: Hyprland protocol → portal; X11 session: root-window key grab → portal. A backend that doesn't exist returns `ListenError::Unavailable` and the next is tried; if none exists the daemon prints why and exits 0. The worker signals the GLib main thread via a `MainContext::channel`; GTK is **lazily initialized on the first press that finds clipboard content** (and the `Application` is `register`ed so windows can be added). Closing preview windows does *not* terminate the daemon.
-  - `show_clipboard(app)` reads via `wl-paste` and dispatches to `build_text_window` / `build_image_window`. Each call builds a fresh `ApplicationWindow` under one shared `Application`, so the daemon opens multiple simultaneous previews.
-- `src/shortcut/` (feature-gated): `hyprland.rs` vendors `protocols/hyprland-global-shortcuts-v1.xml` (shortcut `waypin:toggle`, bound by the user with `hl.dsp.global("waypin:toggle")`; the protocol can't pick a key); `portal.rs` talks to `org.freedesktop.portal.GlobalShortcuts` over gio D-Bus on its own `MainContext` (subscribe to `Response` before each call; `BindShortcuts` in every new session — skipping it when `ListShortcuts` already shows the shortcut leaves it dead on KDE; react to `Activated` only); `x11.rs` grabs the configured trigger with x11rb, also with Caps/Num Lock masks.
-- Config: `$XDG_CONFIG_HOME/waypin/config` (GKeyFile/INI), parsed by `waypin_lib::Config`. `[preview] copy-button` (default true) shows the Copy to Clipboard button. `[preview] always-on-top` (default **true**, the app is a pin) → `set_keep_above` and, in a Wayland session except Hyprland, `gdk::set_allowed_backends("x11")` before `gtk::init` (GTK3 can't keep native Wayland windows on top; verified on KDE). There is no layer-shell code any more: it made previews undecorated and impossible to move or close on KDE.
-- Image format priority is PNG > JPEG > GIF (`src/lib.rs:49`); text detection accepts several MIME aliases. `text/uri-list` is intentionally ignored as "file list".
+- `src/main.rs` handles the CLI and one-shot mode. `src/daemon.rs` coordinates the shortcut listener, clipboard worker, and GLib event loop. The daemon initializes GTK only when the first usable preview arrives. The instance lock is scoped by Wayland socket or X11 server, under the user's private runtime directory.
+- `src/clipboard/` owns utility selection, subprocess deadlines, MIME negotiation, and payload limits. It rechecks the offered format after retrieval because the tools expose no owner token. `src/worker.rs` serializes jobs and permits one outstanding shortcut read.
+- `src/image.rs` validates supported image headers before decoding with GdkPixbuf. It hands immutable bytes back to the main thread. `src/preview/` owns GTK windows and budgets, and reuses one Cairo surface per open image. `src/lib.rs` re-exports configuration and clipboard entry points.
+- `src/config.rs` parses the INI config. `[preview] backend=auto` prefers XWayland for keep-above when available, except on Hyprland where a window rule can pin the native GTK window. Explicit `wayland` and `x11` values affect GTK previews only. `top-wayland` opens the same content in a Layer Shell overlay. `src/preview/layer.rs` keeps the Wayland surface stationary so drag events use stable output-relative coordinates, and restricts the input region to the visible window.
+- `src/shortcut/` is feature-gated. The listener tries the native Hyprland protocol or an X11 grab before the portal, and retries transient failures with bounded backoff (unbounded while a preview is open, since the daemon cannot exit for a systemd restart until the last window closes). The portal subscribes before issuing requests and binds each new session so existing KDE shortcuts receive `Activated`. X11 observes XKB and core map changes, retains unaffected grabs, and pauses its grabs while the keymap lacks the trigger instead of exiting.

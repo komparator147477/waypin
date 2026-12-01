@@ -4,6 +4,8 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+static X11_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A directory with a mock `program` that runs `script`.
 fn mock_program(program: &str, script: &str) -> TempDir {
     let temp_dir = tempfile::tempdir().expect("failed to create temporary directory");
@@ -49,15 +51,19 @@ fn arguments_print_usage_without_initializing_gtk() {
         .output()
         .expect("failed to execute waypin");
 
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+    assert!(output.stderr.is_empty());
 }
 
 /// `waypin --background` in a session with no display and no D-Bus, and with
 /// an empty config, runtime and PATH so the developer's own session can't leak in.
 #[cfg(feature = "global-shortcuts")]
 fn background_command(config: &str) -> (Command, [TempDir; 2]) {
-    let runtime_dir = tempfile::tempdir().expect("failed to create runtime directory");
+    let runtime_dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("failed to create runtime directory");
     let config_home = tempfile::tempdir().expect("failed to create config directory");
     fs::create_dir(config_home.path().join("waypin")).expect("failed to create config dir");
     fs::write(config_home.path().join("waypin/config"), config).expect("failed to write config");
@@ -107,6 +113,26 @@ fn background_mode_can_be_disabled_in_the_config() {
     assert!(stderr.contains("disabled"), "unexpected stderr: {stderr}");
 }
 
+#[cfg(feature = "global-shortcuts")]
+#[test]
+fn background_mode_continues_after_lock_failure() {
+    let (mut command, directories) = background_command("");
+    let output = command
+        .env("XDG_RUNTIME_DIR", directories[0].path().join("missing"))
+        .output()
+        .expect("run waypin");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The lock is best effort: the daemon goes on to look for a shortcut
+    // backend, and this test environment offers none.
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("could not acquire the session lock")
+            && stderr.contains("continuing without duplicate-instance detection")
+            && stderr.contains("no global shortcut"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn empty_clipboard_is_reported_without_initializing_gtk() {
     let mock_bin_dir = mock_wl_paste("#!/bin/sh\nexit 1\n");
@@ -129,6 +155,41 @@ fn unsupported_clipboard_is_reported_without_initializing_gtk() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("Clipboard does not contain supported image or text types."));
+}
+
+#[test]
+fn unavailable_explicit_backend_exits_with_a_diagnostic() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'text/plain\\n'; else printf text; fi\n",
+    );
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir(config.path().join("waypin")).unwrap();
+    fs::write(
+        config.path().join("waypin/config"),
+        "[preview]\nbackend=wayland\n",
+    )
+    .unwrap();
+    let output = waypin_command(&tools)
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_RUNTIME_DIR", config.path())
+        .output()
+        .expect("run waypin");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("could not open a display with [preview] backend=wayland"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn invalid_image_does_not_keep_a_one_shot_process_alive() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'image/png\\n'; else printf bad; fi\n",
+    );
+    let output = waypin_command(&tools).output().expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid image data"));
 }
 
 #[test]
@@ -169,31 +230,35 @@ fn x11_without_xclip_says_so() {
 /// Wayland session and when xclip is missing.
 #[test]
 fn x11_previews_text_set_by_xclip() {
-    use std::io::Write;
+    let _display = X11_TEST.lock().unwrap_or_else(|error| error.into_inner());
     use std::process::Stdio;
     use std::time::Duration;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+        eprintln!("skipping X11 clipboard test without a native X11 display");
         return;
     }
-    let Ok(mut xclip) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-i"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    if Command::new("xclip").arg("-version").output().is_err() {
+        eprintln!("skipping X11 clipboard test without xclip");
         return;
-    };
-    xclip
-        .stdin
-        .take()
-        .expect("xclip stdin")
-        .write_all(b"hello from x11")
-        .expect("failed to write to xclip");
-    assert!(xclip.wait().expect("xclip failed").success());
+    }
+    waypin_lib::copy_text_to_clipboard("hello from x11").expect("waypin could not copy to X11");
+    let output = Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .output()
+        .expect("could not read the copied text");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"hello from x11");
 
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir(config.path().join("waypin")).unwrap();
+    fs::write(
+        config.path().join("waypin/config"),
+        "[preview]\nbackend=x11\n",
+    )
+    .unwrap();
     let mut waypin = Command::new(env!("CARGO_BIN_EXE_waypin"))
+        .env("XDG_CONFIG_HOME", config.path())
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to execute waypin");
@@ -255,6 +320,11 @@ fn wait_for_line(
 /// Press `keysyms` together through XTEST, then release them.
 #[cfg(feature = "global-shortcuts")]
 fn press_keys(keysyms: &[u32]) {
+    hold_keys(keysyms, std::time::Duration::ZERO);
+}
+
+#[cfg(feature = "global-shortcuts")]
+fn hold_keys(keysyms: &[u32], duration: std::time::Duration) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
     use x11rb::protocol::xtest::ConnectionExt as _;
@@ -284,11 +354,107 @@ fn press_keys(keysyms: &[u32]) {
         conn.xtest_fake_input(KEY_PRESS_EVENT, key, 0, root, 0, 0, 0)
             .unwrap();
     }
+    conn.sync().unwrap();
+    std::thread::sleep(duration);
     for &key in keycodes.iter().rev() {
         conn.xtest_fake_input(KEY_RELEASE_EVENT, key, 0, root, 0, 0, 0)
             .unwrap();
     }
     conn.sync().unwrap();
+}
+
+#[cfg(feature = "global-shortcuts")]
+fn preview_windows(pid: u32, expected: usize) -> Vec<u32> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState};
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let atom = conn
+        .intern_atom(false, b"_NET_WM_PID")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let windows: Vec<_> = conn
+            .query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .filter(|&window| {
+                conn.get_window_attributes(window)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
+            })
+            .filter(|&window| {
+                conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| reply.value32()?.next())
+                    == Some(pid)
+            })
+            .filter(|&window| {
+                conn.get_property(false, window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 64)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|reply| reply.value.starts_with(b"Clipboard Text"))
+            })
+            .collect();
+        if windows.len() == expected || std::time::Instant::now() >= deadline {
+            return windows;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(feature = "global-shortcuts")]
+fn with_remapped_f12(check: impl FnOnce() -> bool) -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let min = conn.setup().min_keycode;
+    let max = conn.setup().max_keycode;
+    let map = conn
+        .get_keyboard_mapping(min, max - min + 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let count = map.keysyms_per_keycode;
+    let (index, original) = map
+        .keysyms
+        .chunks(usize::from(count))
+        .enumerate()
+        .find(|(_, codes)| codes.contains(&0xffc8)) // F11
+        .unwrap();
+    let keycode = min + index as u8;
+    struct Restore<'a>(
+        &'a x11rb::rust_connection::RustConnection,
+        u8,
+        u8,
+        &'a [u32],
+    );
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0
+                .change_keyboard_mapping(1, self.1, self.2, self.3)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+    let _restore = Restore(&conn, keycode, count, original);
+    let mut new = vec![0; usize::from(count)];
+    new[0] = 0xffc9; // F12 on a new physical key
+    conn.change_keyboard_mapping(1, keycode, count, &new)
+        .unwrap()
+        .check()
+        .unwrap();
+    check()
 }
 
 /// End to end on a real X server (CI: xvfb): the daemon grabs the configured
@@ -299,6 +465,7 @@ fn press_keys(keysyms: &[u32]) {
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn x11_background_daemon_reacts_to_its_shortcut() {
+    let _display = X11_TEST.lock().unwrap_or_else(|error| error.into_inner());
     use std::process::Stdio;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -330,6 +497,39 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         wait_for_line(&rx, "Clipboard does not contain supported", &mut seen)
     };
 
+    let mut repeat_ok = true;
+    let mut mapping_ok = true;
+    let mut conflict_ok = true;
+    if pressed && std::env::var_os("WAYPIN_TEST_XVFB").is_some() {
+        press_keys(&[0xffe5]); // Caps Lock
+        press_keys(&[0xff7f]); // Num Lock
+        hold_keys(
+            &[0xffe3, 0xffe1, 0xffc9],
+            std::time::Duration::from_millis(900),
+        );
+        repeat_ok = wait_for_line(&rx, "Clipboard does not contain supported", &mut seen);
+        press_keys(&[0xff7f]);
+        press_keys(&[0xffe5]);
+        repeat_ok &= !rx
+            .try_iter()
+            .any(|line| line.contains("Clipboard does not contain supported"));
+
+        mapping_ok = with_remapped_f12(|| {
+            if !wait_for_line(&rx, "listening for the X11 global shortcut", &mut seen) {
+                return false;
+            }
+            press_keys(&[0xffe3, 0xffe1, 0xffc9]);
+            wait_for_line(&rx, "Clipboard does not contain supported", &mut seen)
+        });
+        mapping_ok &= wait_for_line(&rx, "listening for the X11 global shortcut", &mut seen);
+
+        let (mut conflict, _dirs) = background_command("[shortcut]\ntrigger=CTRL+SHIFT+F12\n");
+        let conflict = conflict.env("DISPLAY", &display).output().unwrap();
+        // A taken key is permanent: exit 2 so systemd does not restart.
+        conflict_ok = conflict.status.code() == Some(2)
+            && String::from_utf8_lossy(&conflict.stderr).contains("is already taken");
+    }
+
     let (mut second, _second_dirs) = background_command("");
     let second = second
         .env("DISPLAY", &display)
@@ -338,14 +538,115 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         .output()
         .expect("failed to run a second daemon");
 
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    let mut independent_windows = false;
+    let mut preview_counts = Vec::new();
+    if pressed {
+        use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+        fs::write(mock_bin_dir.path().join("xclip"),
+            "#!/bin/sh\ncase \"$*\" in *TARGETS*) printf 'UTF8_STRING\\n';; *) printf 'preview';; esac\n",
+        ).unwrap();
+        press_keys(&[0xffe3, 0xffe1, 0xffc9]);
+        let first = preview_windows(daemon.id(), 1);
+        preview_counts.push(first.len());
+        if first.len() == 1 {
+            press_keys(&[0xffe3, 0xffe1, 0xffc9]);
+            let second = preview_windows(daemon.id(), 2);
+            preview_counts.push(second.len());
+            if second.len() == 2 {
+                let (conn, _) = x11rb::connect(None).unwrap();
+                conn.set_input_focus(InputFocus::POINTER_ROOT, first[0], 0u32)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                press_keys(&[0xff1b]); // Escape
+                let remaining = preview_windows(daemon.id(), 1);
+                preview_counts.push(remaining.len());
+                independent_windows = remaining.len() == 1 && remaining[0] != first[0];
+            }
+        }
+    }
+
+    let shutdown = Command::new("/bin/kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let shutdown_ok = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break shutdown.success() && status.success();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(shutdown_ok, "daemon did not shut down cleanly");
     assert!(listening, "daemon never grabbed the key; stderr: {seen:?}");
     assert!(pressed, "daemon ignored the key press; stderr: {seen:?}");
+    assert!(
+        repeat_ok,
+        "lock modifiers or auto-repeat suppression failed: {seen:?}"
+    );
+    assert!(
+        mapping_ok,
+        "daemon did not refresh its keyboard mapping: {seen:?}"
+    );
+    assert!(conflict_ok, "a shortcut conflict was not reported");
+    assert!(
+        independent_windows,
+        "expected 1, 2, then 1 preview after Escape, got {preview_counts:?}; stderr: {seen:?}"
+    );
     let second_stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(second.status.code(), Some(0), "stderr: {second_stderr}");
     assert!(
         second_stderr.contains("already running"),
         "unexpected stderr: {second_stderr}"
     );
+}
+
+#[test]
+fn a_new_file_list_is_filtered_after_reading_text() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then\n\
+         if [ -e \"$STATE\" ]; then printf 'text/uri-list\\ntext/plain\\n'; else printf 'text/plain\\n'; fi\n\
+         else [ \"$*\" = '--no-newline --type text/plain' ] || exit 1; : > \"$STATE\"; printf old; fi\n",
+    );
+    let output = waypin_command(&tools)
+        .env("STATE", tools.path().join("state"))
+        .output()
+        .expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Clipboard contains a file list"));
+}
+
+#[test]
+fn inconsistent_utf8_target_retries_once_and_rejects_binary() {
+    let tools = mock_wl_paste(
+        "#!/bin/sh\nif [ \"$1\" = --list-types ]; then printf 'UTF8_STRING\\ntext/plain\\n';\n\
+         else [ \"$*\" = '--no-newline --type UTF8_STRING' ] || exit 1; printf x >> \"$STATE\"; printf '\\377\\000'; fi\n",
+    );
+    let state = tools.path().join("attempts");
+    let output = waypin_command(&tools)
+        .env("STATE", &state)
+        .output()
+        .expect("run waypin");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not match the offered text format")
+    );
+    assert_eq!(fs::read(state).unwrap(), b"xx");
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland compositor"]
+fn wayland_preserves_clipboard_ownership() {
+    assert_eq!(std::env::var("WAYPIN_TEST_WAYLAND").as_deref(), Ok("1"));
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+    waypin_lib::copy_text_to_clipboard("hello from Wayland").unwrap();
+    assert!(matches!(
+        waypin_lib::clipboard::read(),
+        Ok(waypin_lib::clipboard::ClipboardContent::Text(text)) if text == "hello from Wayland"
+    ));
 }
