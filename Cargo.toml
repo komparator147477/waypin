@@ -27,6 +27,7 @@ wayland-scanner = { version = "0.31", optional = true }
 x11rb = { version = "0.13", features = ["xkb"], optional = true }
 
 [dev-dependencies]
+rustix = { version = "1.1", features = ["pty"] }
 x11rb = { version = "0.13", features = ["xtest"] }
 
 [features]

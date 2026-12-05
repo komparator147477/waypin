@@ -56,32 +56,73 @@ fn arguments_print_usage_without_initializing_gtk() {
     assert!(output.stderr.is_empty());
 }
 
+/// A pseudo-terminal: the slave end makes waypin's stdin a terminal. Keep the
+/// master alive while waypin runs.
+fn pty() -> (std::os::fd::OwnedFd, fs::File) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open pty master");
+    grantpt(&master).expect("grantpt");
+    unlockpt(&master).expect("unlockpt");
+    let name = ptsname(&master, Vec::new()).expect("ptsname");
+    let slave = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .expect("open pty slave");
+    (master, slave)
+}
+
+/// A directory with a mock editor that prints its name and the file it got.
+fn mock_editor(editor: &str, exit: u8) -> TempDir {
+    mock_program(
+        editor,
+        &format!(
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ -f \"$1\" ] || exit 1\n\
+             printf '%s\\n' '{editor}' \"$1\"\nexit {exit}\n"
+        ),
+    )
+}
+
+/// `waypin config edit` with only `tools` on PATH, in a terminal if `tty`.
+/// Keep the returned pty master alive while the command runs.
+fn config_edit(
+    tools: &[&TempDir],
+    config_home: &std::path::Path,
+    tty: bool,
+) -> (Command, Option<std::os::fd::OwnedFd>) {
+    let path = std::env::join_paths(tools.iter().map(|dir| dir.path())).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_waypin"));
+    command
+        .args(["config", "edit"])
+        .env("PATH", path)
+        .env("XDG_CONFIG_HOME", config_home)
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
+    let master = tty.then(|| {
+        let (master, slave) = pty();
+        command.stdin(slave);
+        master
+    });
+    (command, master)
+}
+
 #[test]
 fn config_edit_uses_the_first_available_editor() {
     let editors = ["xdg-open", "nvim", "vim", "nano"];
     let tools: Vec<_> = editors
         .iter()
-        .map(|editor| {
-            mock_program(
-                editor,
-                &format!("#!/bin/sh\n[ \"$#\" -eq 1 ] && [ -f \"$1\" ] || exit 1\nprintf '%s\\n' '{editor}' \"$1\"\n"),
-            )
-        })
+        .map(|editor| mock_editor(editor, 0))
         .collect();
     let temp_dir = tempfile::tempdir().unwrap();
     let config_home = temp_dir.path().join("config home");
     let config_path = config_home.join("waypin/config");
 
     for (index, editor) in editors.iter().enumerate() {
-        let path = std::env::join_paths(tools[index..].iter().map(TempDir::path)).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_waypin"))
-            .args(["config", "edit"])
-            .env("PATH", path)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .output()
-            .expect("run waypin config edit");
+        let tools: Vec<_> = tools[index..].iter().collect();
+        let (mut command, _pty) = config_edit(&tools, &config_home, true);
+        let output = command.output().expect("run waypin config edit");
 
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
@@ -92,13 +133,78 @@ fn config_edit_uses_the_first_available_editor() {
 }
 
 #[test]
+fn config_edit_falls_back_when_xdg_open_fails() {
+    // xdg-open exits 3 when no handler or desktop is found.
+    let xdg_open = mock_editor("xdg-open", 3);
+    let nvim = mock_editor("nvim", 0);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_home = temp_dir.path().join("config-home");
+
+    let (mut command, _pty) = config_edit(&[&xdg_open, &nvim], &config_home, true);
+    let output = command.output().expect("run waypin config edit");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("xdg-open\n"), "{stdout}");
+    assert!(stdout.contains("nvim\n"), "{stdout}");
+}
+
+#[test]
+fn config_edit_prefers_visual_and_editor_to_the_built_in_list() {
+    let tools = mock_program(
+        "hx",
+        "#!/bin/sh\n[ \"$1\" = --flag ] && [ -f \"$2\" ] || exit 1\nprintf 'hx\\n'\n",
+    );
+    let nvim = mock_editor("nvim", 0);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_home = temp_dir.path().join("config-home");
+
+    for variable in ["VISUAL", "EDITOR"] {
+        let (mut command, _pty) = config_edit(&[&tools, &nvim], &config_home, true);
+        let output = command
+            .env(variable, "hx --flag")
+            .output()
+            .expect("run waypin config edit");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"hx\n");
+    }
+
+    // An editor that is not installed is skipped.
+    let (mut command, _pty) = config_edit(&[&nvim], &config_home, true);
+    let output = command
+        .env("EDITOR", "not-installed-editor")
+        .output()
+        .expect("run waypin config edit");
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("nvim\n"));
+}
+
+#[test]
+fn config_edit_without_a_terminal_does_not_start_a_terminal_editor() {
+    let nvim = mock_editor("nvim", 0);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_home = temp_dir.path().join("config-home");
+
+    let (mut command, _pty) = config_edit(&[&nvim], &config_home, false);
+    let output = command
+        .env("EDITOR", "nvim")
+        .output()
+        .expect("run waypin config edit");
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no editor available"), "{stderr}");
+    assert!(stderr.contains("need a terminal"), "{stderr}");
+}
+
+#[test]
 fn config_edit_reports_a_missing_editor_and_uses_the_home_config() {
     let home = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     let path = home.path().join(".config/waypin/config");
-    let output = Command::new(env!("CARGO_BIN_EXE_waypin"))
-        .args(["config", "edit"])
-        .env("PATH", bin.path())
+    let (mut command, _pty) = config_edit(&[&bin], home.path(), true);
+    let output = command
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", home.path())
         .output()
@@ -109,6 +215,86 @@ fn config_edit_reports_a_missing_editor_and_uses_the_home_config() {
     assert!(stderr.contains("no editor available"), "{stderr}");
     assert!(stderr.contains(&*path.to_string_lossy()), "{stderr}");
     assert!(path.is_file());
+}
+
+#[test]
+fn relative_config_home_is_ignored() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let tools = mock_wl_paste("#!/bin/sh\nexit 1\n");
+
+    let output = waypin_command(&tools)
+        .current_dir(cwd.path())
+        .env("XDG_CONFIG_HOME", "relative-config")
+        .env("HOME", home.path())
+        .output()
+        .expect("run waypin");
+
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("config"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+    assert!(home.path().join(".config/waypin/config").is_file());
+
+    // A relative HOME as well leaves no config directory at all.
+    let output = waypin_command(&tools)
+        .current_dir(cwd.path())
+        .env("XDG_CONFIG_HOME", "relative-config")
+        .env("HOME", "relative-home")
+        .output()
+        .expect("run waypin");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("config"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn dangling_config_symlink_is_left_alone() {
+    let tools = mock_wl_paste("#!/bin/sh\nexit 1\n");
+    let config_dir = tools.path().join("config-home/waypin");
+    let target = tools.path().join("dotfiles/waypin-config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, config_dir.join("config")).unwrap();
+
+    let output = waypin_command(&tools).output().expect("run waypin");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("config"), "{stderr}");
+    assert!(!target.exists());
+
+    // `config edit` opens the link, so saving creates the target.
+    let editor = mock_program("nvim", "#!/bin/sh\nprintf '[preview]\\n' > \"$1\"\n");
+    let (mut command, _pty) = config_edit(&[&editor], &tools.path().join("config-home"), true);
+    let output = command.output().expect("run waypin config edit");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "[preview]\n");
+}
+
+#[test]
+fn generated_config_follows_the_umask() {
+    let tools = mock_wl_paste("#!/bin/sh\nexit 1\n");
+    let config_path = tools.path().join("config-home/waypin/config");
+
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 022 && exec \"$0\"",
+            env!("CARGO_BIN_EXE_waypin"),
+        ])
+        .env("PATH", tools.path())
+        .env("XDG_CONFIG_HOME", tools.path().join("config-home"))
+        .env("WAYLAND_DISPLAY", "wayland-mock")
+        .output()
+        .expect("run waypin");
+
+    let mode = fs::metadata(&config_path)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"))
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
 }
 
 /// `waypin --background` in a session with no display and no D-Bus, and with
@@ -214,8 +400,9 @@ fn first_launch_creates_default_config_and_later_launches_preserve_edits() {
     let generated = fs::read_to_string(&config_path).expect("read generated config");
     assert!(generated.contains("[preview]"));
     assert!(generated.contains("[shortcut]"));
-    assert!(generated.contains("copy-button=true"));
-    assert!(generated.contains("trigger=CTRL+SHIFT+Print"));
+    // Defaults are commented out so they keep following the built-in ones.
+    assert!(generated.contains("\n#copy-button=true\n"));
+    assert!(generated.contains("\n#trigger=CTRL+SHIFT+Print\n"));
     let (parsed, warnings) = waypin_lib::Config::parse(&generated).expect("parse generated config");
     assert_eq!(parsed, waypin_lib::Config::default());
     assert!(warnings.is_empty());

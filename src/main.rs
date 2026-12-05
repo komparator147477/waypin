@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 
@@ -86,22 +86,71 @@ fn edit_config() -> Result<(), String> {
     let path = waypin_lib::ensure_config_file()?;
     let path =
         std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    for editor in ["xdg-open", "nvim", "vim", "nano"] {
+
+    // xdg-open exits non-zero when it finds no handler (SSH, a TTY, a bare
+    // window manager): fall back to a terminal editor then.
+    match Command::new("xdg-open").arg(&path).status() {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(_) => {}
+        Err(error) if is_missing(&error) => {}
+        Err(error) => return Err(format!("could not launch xdg-open: {error}")),
+    }
+
+    // Terminal editors need a terminal: launched from a keybinding they would
+    // hang or quit at once.
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "no editor available: xdg-open could not open the config, and terminal \
+             editors need a terminal. Config file: {}",
+            path.display()
+        ));
+    }
+    for variable in ["VISUAL", "EDITOR"] {
+        let Some(editor) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        // Run through the shell, like git does, so the value may carry arguments.
+        let mut script = editor.clone();
+        script.push(" \"$@\"");
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("sh")
+            .arg(&path)
+            .status()
+            .map_err(|error| format!("could not launch /bin/sh: {error}"))?;
+        match status.code() {
+            Some(0) => return Ok(()),
+            // 126/127: the shell could not find or run the editor.
+            Some(126 | 127) => {}
+            _ => {
+                return Err(format!(
+                    "${variable} ({}) failed ({status})",
+                    editor.to_string_lossy()
+                ))
+            }
+        }
+    }
+    for editor in ["nvim", "vim", "nano"] {
         match Command::new(editor).arg(&path).status() {
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => return Err(format!("{editor} failed ({status})")),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied
-                ) => {}
+            Err(error) if is_missing(&error) => {}
             Err(error) => return Err(format!("could not launch {editor}: {error}")),
         }
     }
     Err(format!(
-        "no editor available (tried xdg-open, nvim, vim, nano). Config file: {}",
+        "no editor available (tried xdg-open, $VISUAL, $EDITOR, nvim, vim, nano). \
+         Config file: {}",
         path.display()
     ))
+}
+
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied
+    )
 }
 
 fn usage(program: &str) -> String {
