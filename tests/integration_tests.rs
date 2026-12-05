@@ -299,27 +299,82 @@ fn dangling_config_symlink_is_left_alone() {
 }
 
 #[test]
-fn generated_config_follows_the_umask() {
+fn generated_config_is_never_writable_by_others() {
     let tools = mock_wl_paste("#!/bin/sh\nexit 1\n");
     let config_path = tools.path().join("config-home/waypin/config");
 
-    let output = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "umask 022 && exec \"$0\"",
-            env!("CARGO_BIN_EXE_waypin"),
-        ])
-        .env("PATH", tools.path())
-        .env("XDG_CONFIG_HOME", tools.path().join("config-home"))
-        .env("WAYLAND_DISPLAY", "wayland-mock")
-        .output()
-        .expect("run waypin");
+    for (umask, expected) in [("022", 0o644), ("002", 0o644), ("077", 0o600)] {
+        let _ = fs::remove_file(&config_path);
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("umask {umask} && exec \"$0\""),
+                env!("CARGO_BIN_EXE_waypin"),
+            ])
+            .env("PATH", tools.path())
+            .env("XDG_CONFIG_HOME", tools.path().join("config-home"))
+            .env("WAYLAND_DISPLAY", "wayland-mock")
+            .output()
+            .expect("run waypin");
 
-    let mode = fs::metadata(&config_path)
-        .unwrap_or_else(|error| panic!("{error}: {output:?}"))
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o644);
+        let mode = fs::metadata(&config_path)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, expected, "umask {umask}");
+    }
+}
+
+#[test]
+fn a_fifo_at_the_config_path_does_not_block_startup() {
+    let tools = mock_wl_paste("#!/bin/sh\nexit 1\n");
+    let config_dir = tools.path().join("config-home/waypin");
+    fs::create_dir_all(&config_dir).unwrap();
+    let status = Command::new("mkfifo")
+        .arg(config_dir.join("config"))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+
+    let mut child = waypin_command(&tools)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run waypin");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("waypin blocked on the FIFO config");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected a regular config file"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn config_edit_opens_a_dangling_symlink_in_a_read_only_directory() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_home = temp_dir.path().join("config-home");
+    let config_dir = config_home.join("waypin");
+    let target = temp_dir.path().join("dotfiles/config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, config_dir.join("config")).unwrap();
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let editor = mock_program("nvim", "#!/bin/sh\nprintf '[preview]\\n' > \"$1\"\n");
+    let (mut command, _pty) = config_edit(&[&editor], &config_home, true);
+    let output = command.output().expect("run waypin config edit");
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "[preview]\n");
 }
 
 /// `waypin --background` in a session with no display and no D-Bus, and with

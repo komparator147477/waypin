@@ -33,13 +33,18 @@ pub fn ensure_config_file() -> Result<PathBuf, String> {
 fn create_default_config(dir: &Path, path: &Path) -> io::Result<()> {
     match fs::metadata(path) {
         Ok(metadata) => return check_config_file(&metadata),
+        // A dangling symlink, e.g. a dotfiles link whose target is not there
+        // yet. Leave it alone: editing through it creates the target, even
+        // when the directory holding the link is read-only.
+        Err(error) if error.kind() == ErrorKind::NotFound && is_symlink(path) => return Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     fs::create_dir_all(dir)?;
-    // Default to 0666 minus the umask, like any other newly created config file.
+    // 0644 minus the umask: readable like other config files, but never
+    // writable by the group or others, whatever the umask.
     let mut file = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o666))
+        .permissions(fs::Permissions::from_mode(0o644))
         .tempfile_in(dir)?;
     file.write_all(default_config_text().as_bytes())?;
 
@@ -48,18 +53,16 @@ fn create_default_config(dir: &Path, path: &Path) -> io::Result<()> {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => match fs::metadata(path) {
             Ok(metadata) => check_config_file(&metadata),
-            // A dangling symlink, e.g. a dotfiles link whose target is not there
-            // yet. Leave it alone: editing through it creates the target.
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) =>
-            {
-                Ok(())
-            }
+            // A concurrent launch's dangling symlink.
+            Err(error) if error.kind() == ErrorKind::NotFound && is_symlink(path) => Ok(()),
             Err(error) => Err(error),
         },
         Err(error) => Err(error.error),
     }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 fn check_config_file(metadata: &fs::Metadata) -> io::Result<()> {
@@ -242,6 +245,20 @@ impl Config {
         };
         let path = dir.join("config");
         let _ = create_default_config(&dir, &path);
+        // Never open anything but a regular file: reading a FIFO would block.
+        match fs::metadata(&path) {
+            Ok(metadata) => {
+                if let Err(error) = check_config_file(&metadata) {
+                    eprintln!("waypin: {}: {error}", path.display());
+                    return Self::default();
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("waypin: {}: {e}", path.display());
+                return Self::default();
+            }
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
