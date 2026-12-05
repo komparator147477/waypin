@@ -126,7 +126,8 @@ sharply under fractional display scaling than XWayland.
 
 Set `backend=top-wayland` to try an always-on-top native Wayland preview
 on desktops that support Layer Shell, such as Budgie with labwc. Drag the
-titlebar to move the preview within its screen. It follows your system’s
+titlebar to move the preview. You can drag it partly off-screen and use the
+visible part of the titlebar to pull it back. It follows your system’s
 light or dark preference. Close it with the titlebar
 button or press Esc while it has focus. On a compositor without Layer
 Shell, Waypin opens a regular Wayland preview.

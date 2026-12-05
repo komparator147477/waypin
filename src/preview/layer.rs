@@ -6,6 +6,9 @@ use std::rc::Rc;
 use gtk::{cairo, gdk, glib, prelude::*, ApplicationWindow, Widget};
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
+const MIN_VISIBLE_TITLE_WIDTH: i32 = 48;
+const MIN_VISIBLE_TITLE_HEIGHT: i32 = 12;
+
 pub(super) fn show(
     window: &ApplicationWindow,
     content: &impl IsA<Widget>,
@@ -22,7 +25,9 @@ pub(super) fn show(
         window.set_anchor(edge, true);
     }
 
-    let canvas = gtk::Fixed::new();
+    // GtkLayout keeps the canvas sized to the output when a child crosses its edge.
+    let canvas = gtk::Layout::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    canvas.set_size(1, 1);
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.style_context().add_class("waypin-layer-panel");
     content.set_size_request(size.0, size.1);
@@ -65,6 +70,7 @@ pub(super) fn show(
     let moved = Rc::new(Cell::new(false));
     let centered = moved.clone();
     let first_panel = panel.downgrade();
+    let first_title = label.downgrade();
     let previous_size = Cell::new((0, 0));
     canvas.connect_size_allocate(move |canvas, rect| {
         if previous_size.replace((rect.width(), rect.height())) == (rect.width(), rect.height()) {
@@ -72,15 +78,20 @@ pub(super) fn show(
         }
         let canvas = canvas.downgrade();
         let panel = first_panel.clone();
+        let title = first_title.clone();
         let moved = centered.clone();
         glib::idle_add_local_once(move || {
-            if let (Some(canvas), Some(panel)) = (canvas.upgrade(), panel.upgrade()) {
-                let (max_x, max_y) = position_bounds(&canvas, &panel);
+            if let (Some(canvas), Some(panel), Some(title)) =
+                (canvas.upgrade(), panel.upgrade(), title.upgrade())
+            {
                 let rect = panel.allocation();
                 let (x, y) = if moved.get() {
-                    (rect.x().clamp(0, max_x), rect.y().clamp(0, max_y))
+                    keep_title_visible(&canvas, &panel, &title, rect.x(), rect.y())
                 } else {
-                    (max_x / 2, max_y / 2)
+                    (
+                        (canvas.allocated_width() - rect.width()).max(0) / 2,
+                        (canvas.allocated_height() - rect.height()).max(0) / 2,
+                    )
                 };
                 canvas.move_(&panel, x, y);
             }
@@ -117,12 +128,14 @@ pub(super) fn show(
             drag_origin.get(),
         ) {
             moved.set(true);
-            let (max_x, max_y) = position_bounds(&canvas, &panel);
-            canvas.move_(
+            let (x, y) = keep_title_visible(
+                &canvas,
                 &panel,
-                (x + dx.round() as i32).clamp(0, max_x),
-                (y + dy.round() as i32).clamp(0, max_y),
+                &label,
+                x.saturating_add(dx.round() as i32),
+                y.saturating_add(dy.round() as i32),
             );
+            canvas.move_(&panel, x, y);
         }
     });
     // GTK3 event controllers have to be retained by their caller.
@@ -132,24 +145,53 @@ pub(super) fn show(
 
 fn update_input_region(window: &ApplicationWindow, rect: &gtk::Allocation) {
     if let Some(surface) = window.window() {
+        let left = rect.x().max(0);
+        let top = rect.y().max(0);
+        let right = (rect.x() + rect.width()).min(window.allocated_width());
+        let bottom = (rect.y() + rect.height()).min(window.allocated_height());
         let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
-            rect.x(),
-            rect.y(),
-            rect.width(),
-            rect.height(),
+            left,
+            top,
+            (right - left).max(0),
+            (bottom - top).max(0),
         ));
         surface.input_shape_combine_region(&region, 0, 0);
     }
 }
 
-fn position_bounds(canvas: &gtk::Fixed, panel: &gtk::Box) -> (i32, i32) {
+fn keep_title_visible(
+    canvas: &gtk::Layout,
+    panel: &gtk::Box,
+    title: &gtk::Label,
+    x: i32,
+    y: i32,
+) -> (i32, i32) {
+    // The title label excludes the close button and can always start a new drag.
+    let (left, top) = title.translate_coordinates(panel, 0, 0).unwrap_or_default();
     (
-        (canvas.allocated_width() - panel.allocated_width()).max(0),
-        (canvas.allocated_height() - panel.allocated_height()).max(0),
+        clamp_axis(
+            x,
+            canvas.allocated_width(),
+            left,
+            title.allocated_width(),
+            MIN_VISIBLE_TITLE_WIDTH,
+        ),
+        clamp_axis(
+            y,
+            canvas.allocated_height(),
+            top,
+            title.allocated_height(),
+            MIN_VISIBLE_TITLE_HEIGHT,
+        ),
     )
 }
 
-fn contains(widget: &impl IsA<Widget>, canvas: &gtk::Fixed, x: f64, y: f64) -> bool {
+fn clamp_axis(position: i32, canvas: i32, start: i32, size: i32, visible: i32) -> i32 {
+    let visible = visible.min(canvas).min(size);
+    position.clamp(visible - start - size, canvas - start - visible)
+}
+
+fn contains(widget: &impl IsA<Widget>, canvas: &gtk::Layout, x: f64, y: f64) -> bool {
     widget
         .translate_coordinates(canvas, 0, 0)
         .is_some_and(|(left, top)| {
@@ -228,3 +270,21 @@ const PANEL_STYLE: &str = "
             color: @waypin_fg;
         }
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_drag_keeps_part_of_the_title_visible() {
+        assert_eq!(clamp_axis(263, 960, 9, 386, MIN_VISIBLE_TITLE_WIDTH), 263);
+        assert_eq!(clamp_axis(-400, 960, 9, 386, MIN_VISIBLE_TITLE_WIDTH), -347);
+        assert_eq!(clamp_axis(959, 960, 9, 386, MIN_VISIBLE_TITLE_WIDTH), 903);
+    }
+
+    #[test]
+    fn offscreen_drag_uses_the_available_title_and_canvas_space() {
+        assert_eq!(clamp_axis(-30, 5, 1, 26, MIN_VISIBLE_TITLE_HEIGHT), -22);
+        assert_eq!(clamp_axis(99, 100, 1, 8, MIN_VISIBLE_TITLE_HEIGHT), 91);
+    }
+}
