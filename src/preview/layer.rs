@@ -121,8 +121,8 @@ pub(super) fn show(
         queue_reclamp();
     });
 
-    connect_drag(window, &canvas, &panel, &header, &label, &close, moved);
     window.show_all();
+    connect_drag(window, &canvas, &panel, &header, &label, &close, moved);
 }
 
 fn connect_drag(
@@ -149,6 +149,7 @@ fn connect_drag(
                 monitor,
                 pointer_start: (x, y),
                 panel_start: (rect.x(), rect.y()),
+                offset: (0.0, 0.0),
                 preview: None,
             }));
             gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -162,18 +163,15 @@ fn connect_drag(
         let mut drag = drag.borrow_mut();
         let Some(drag) = drag.as_mut() else { return };
         moved.set(true);
+        drag.offset = (dx, dy);
         if let Some((target, position)) = drag.destination(dx, dy) {
-            let position = keep_title_visible(monitor_size(&target), &panel, &title, position);
             if let Some(preview) = drag.preview.as_ref() {
+                let position = keep_title_visible(monitor_size(&target), &panel, &title, position);
                 preview.move_to(&target, position);
-                return;
+            } else {
+                panel.queue_draw();
             }
-            if let Some(preview) = DragPreview::new(&window, &panel, &target, position) {
-                drag.preview = Some(preview);
-                panel.set_opacity(0.0);
-                update_input_region(&window, &panel);
-                return;
-            }
+            return;
         }
         if drag.preview.take().is_some() {
             panel.set_opacity(1.0);
@@ -183,6 +181,26 @@ fn connect_drag(
             keep_title_visible(canvas_size(&canvas), &panel, &title, drag.position(dx, dy));
         canvas.move_(&panel, x, y);
     }));
+
+    // GTK rejects widget snapshots with pending allocations. Wait for the
+    // source's frame to finish layout and paint before capturing the panel.
+    if let Some(clock) = window.frame_clock() {
+        clock.connect_after_paint(glib::clone!(@weak window, @weak panel, @weak title,
+            @strong drag => move |_| {
+            let mut active_drag = drag.borrow_mut();
+            let Some(drag) = active_drag.as_mut().filter(|drag| drag.preview.is_none()) else {
+                return;
+            };
+            let (dx, dy) = drag.offset;
+            let Some((target, position)) = drag.destination(dx, dy) else { return };
+            let position = keep_title_visible(monitor_size(&target), &panel, &title, position);
+            if let Some(preview) = DragPreview::new(&window, &panel, &target, position) {
+                drag.preview = Some(preview);
+                panel.set_opacity(0.0);
+                update_input_region(&window, &panel);
+            }
+        }));
+    }
 
     gesture.connect_cancel(
         glib::clone!(@weak window, @weak panel, @strong drag => move |_, _| {
@@ -224,6 +242,7 @@ struct Drag {
     monitor: Option<gdk::Monitor>,
     pointer_start: (f64, f64),
     panel_start: (i32, i32),
+    offset: (f64, f64),
     preview: Option<DragPreview>,
 }
 
@@ -284,10 +303,16 @@ impl DragPreview {
         );
         let recording =
             cairo::RecordingSurface::create(cairo::Content::ColorAlpha, Some(bounds)).ok()?;
-        panel.draw(&cairo::Context::new(&recording).ok()?);
+        let context = cairo::Context::new(&recording).ok()?;
+        panel.draw(&context);
+        context.status().ok()?;
+        let (_, _, width, height) = recording.ink_extents();
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
 
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
         let screen = GtkWindowExt::screen(source)?;
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_screen(&screen);
         window.set_visual(screen.rgba_visual().as_ref());
         setup_layer(&window, "waypin-preview-drag", KeyboardMode::None);
