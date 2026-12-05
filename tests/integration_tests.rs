@@ -30,17 +30,15 @@ fn waypin_command(mock_bin_dir: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_waypin"));
     command
         .env("PATH", mock_bin_dir.path())
+        .env("XDG_CONFIG_HOME", mock_bin_dir.path().join("config-home"))
         .env("WAYLAND_DISPLAY", "wayland-mock");
     command
 }
 
 /// waypin in an X11 session (no WAYLAND_DISPLAY), with only the mock tools on PATH.
 fn waypin_x11_command(mock_bin_dir: &TempDir) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_waypin"));
-    command
-        .env("PATH", mock_bin_dir.path())
-        .env_remove("WAYLAND_DISPLAY")
-        .env("DISPLAY", ":99");
+    let mut command = waypin_command(mock_bin_dir);
+    command.env_remove("WAYLAND_DISPLAY").env("DISPLAY", ":99");
     command
 }
 
@@ -52,21 +50,81 @@ fn arguments_print_usage_without_initializing_gtk() {
         .expect("failed to execute waypin");
 
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Usage:"));
+    assert!(stdout.contains("config edit"));
     assert!(output.stderr.is_empty());
 }
 
+#[test]
+fn config_edit_uses_the_first_available_editor() {
+    let editors = ["xdg-open", "nvim", "vim", "nano"];
+    let tools: Vec<_> = editors
+        .iter()
+        .map(|editor| {
+            mock_program(
+                editor,
+                &format!("#!/bin/sh\n[ \"$#\" -eq 1 ] && [ -f \"$1\" ] || exit 1\nprintf '%s\\n' '{editor}' \"$1\"\n"),
+            )
+        })
+        .collect();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_home = temp_dir.path().join("config home");
+    let config_path = config_home.join("waypin/config");
+
+    for (index, editor) in editors.iter().enumerate() {
+        let path = std::env::join_paths(tools[index..].iter().map(TempDir::path)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_waypin"))
+            .args(["config", "edit"])
+            .env("PATH", path)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run waypin config edit");
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("{editor}\n{}\n", config_path.display()).as_bytes()
+        );
+    }
+}
+
+#[test]
+fn config_edit_reports_a_missing_editor_and_uses_the_home_config() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let path = home.path().join(".config/waypin/config");
+    let output = Command::new(env!("CARGO_BIN_EXE_waypin"))
+        .args(["config", "edit"])
+        .env("PATH", bin.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env("HOME", home.path())
+        .output()
+        .expect("run waypin config edit");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no editor available"), "{stderr}");
+    assert!(stderr.contains(&*path.to_string_lossy()), "{stderr}");
+    assert!(path.is_file());
+}
+
 /// `waypin --background` in a session with no display and no D-Bus, and with
-/// an empty config, runtime and PATH so the developer's own session can't leak in.
+/// isolated config and runtime directories.
 #[cfg(feature = "global-shortcuts")]
-fn background_command(config: &str) -> (Command, [TempDir; 2]) {
+fn background_command(config: Option<&str>) -> (Command, [TempDir; 2]) {
     let runtime_dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
         .expect("failed to create runtime directory");
     let config_home = tempfile::tempdir().expect("failed to create config directory");
-    fs::create_dir(config_home.path().join("waypin")).expect("failed to create config dir");
-    fs::write(config_home.path().join("waypin/config"), config).expect("failed to write config");
+    if let Some(config) = config {
+        fs::create_dir(config_home.path().join("waypin")).expect("failed to create config dir");
+        fs::write(config_home.path().join("waypin/config"), config)
+            .expect("failed to write config");
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_waypin"));
     command
         .arg("--background")
@@ -85,7 +143,7 @@ fn background_command(config: &str) -> (Command, [TempDir; 2]) {
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn background_mode_without_any_shortcut_backend_says_to_bind_the_command() {
-    let (mut command, _dirs) = background_command("");
+    let (mut command, dirs) = background_command(None);
     let output = command.output().expect("failed to execute waypin");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -100,12 +158,13 @@ fn background_mode_without_any_shortcut_backend_says_to_bind_the_command() {
         "unexpected stderr: {stderr}"
     );
     assert!(output.stdout.is_empty());
+    assert!(dirs[1].path().join("waypin/config").is_file());
 }
 
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn background_mode_can_be_disabled_in_the_config() {
-    let (mut command, _dirs) = background_command("[shortcut]\nenabled=false\n");
+    let (mut command, _dirs) = background_command(Some("[shortcut]\nenabled=false\n"));
     let output = command.output().expect("failed to execute waypin");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -116,7 +175,7 @@ fn background_mode_can_be_disabled_in_the_config() {
 #[cfg(feature = "global-shortcuts")]
 #[test]
 fn background_mode_continues_after_lock_failure() {
-    let (mut command, directories) = background_command("");
+    let (mut command, directories) = background_command(Some(""));
     let output = command
         .env("XDG_RUNTIME_DIR", directories[0].path().join("missing"))
         .output()
@@ -143,6 +202,28 @@ fn empty_clipboard_is_reported_without_initializing_gtk() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("Could not retrieve clipboard types or clipboard is empty."));
+}
+
+#[test]
+fn first_launch_creates_default_config_and_later_launches_preserve_edits() {
+    let tools = mock_wl_paste("#!/bin/sh\nexit 1\n");
+    let mut command = waypin_command(&tools);
+    let config_path = tools.path().join("config-home/waypin/config");
+
+    command.output().expect("run waypin");
+    let generated = fs::read_to_string(&config_path).expect("read generated config");
+    assert!(generated.contains("[preview]"));
+    assert!(generated.contains("[shortcut]"));
+    assert!(generated.contains("copy-button=true"));
+    assert!(generated.contains("trigger=CTRL+SHIFT+Print"));
+    let (parsed, warnings) = waypin_lib::Config::parse(&generated).expect("parse generated config");
+    assert_eq!(parsed, waypin_lib::Config::default());
+    assert!(warnings.is_empty());
+
+    let edited = "[preview]\ncopy-button=false\n";
+    fs::write(&config_path, edited).unwrap();
+    command.output().expect("run waypin again");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), edited);
 }
 
 #[test]
@@ -480,7 +561,7 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         "xclip",
         "#!/bin/sh\nprintf 'TARGETS\\napplication/pdf\\n'\n",
     );
-    let (mut command, _dirs) = background_command("[shortcut]\ntrigger=CTRL+SHIFT+F12\n");
+    let (mut command, _dirs) = background_command(Some("[shortcut]\ntrigger=CTRL+SHIFT+F12\n"));
     command
         .env("DISPLAY", &display)
         .env("PATH", mock_bin_dir.path())
@@ -523,14 +604,15 @@ fn x11_background_daemon_reacts_to_its_shortcut() {
         });
         mapping_ok &= wait_for_line(&rx, "listening for the X11 global shortcut", &mut seen);
 
-        let (mut conflict, _dirs) = background_command("[shortcut]\ntrigger=CTRL+SHIFT+F12\n");
+        let (mut conflict, _dirs) =
+            background_command(Some("[shortcut]\ntrigger=CTRL+SHIFT+F12\n"));
         let conflict = conflict.env("DISPLAY", &display).output().unwrap();
         // A taken key is permanent: exit 2 so systemd does not restart.
         conflict_ok = conflict.status.code() == Some(2)
             && String::from_utf8_lossy(&conflict.stderr).contains("is already taken");
     }
 
-    let (mut second, _second_dirs) = background_command("");
+    let (mut second, _second_dirs) = background_command(Some(""));
     let second = second
         .env("DISPLAY", &display)
         // Same runtime dir, so the same lock file.

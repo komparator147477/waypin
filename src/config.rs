@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use gtk::glib;
 
@@ -9,8 +11,65 @@ pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
         .map(|config| config.join("waypin"))
+}
+
+/// Return the path to the user config, creating it with the defaults if missing.
+pub fn ensure_config_file() -> Result<PathBuf, String> {
+    let dir =
+        config_dir().ok_or("could not find the config directory (set XDG_CONFIG_HOME or HOME)")?;
+    let path = dir.join("config");
+    create_default_config(&dir, &path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
+}
+
+fn create_default_config(dir: &Path, path: &Path) -> io::Result<()> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            let config = Config::default();
+            writeln!(
+                file,
+                "[preview]\n\
+                 # Request that previews stay above other windows.\n\
+                 always-on-top={}\n\
+                 # Preview backend: auto, x11, wayland, or top-wayland.\n\
+                 backend={}\n\
+                 # Show the Copy to Clipboard button.\n\
+                 copy-button={}\n\n\
+                 [shortcut]\n\
+                 # Set to false to disable the global shortcut.\n\
+                 enabled={}\n\
+                 # On KDE and GNOME, change the trigger in the system shortcut settings.\n\
+                 trigger={}",
+                config.always_on_top,
+                config.backend.as_str(),
+                config.copy_button,
+                config.shortcut_enabled,
+                config.shortcut_trigger,
+            )?;
+
+            // Publish the whole file without replacing a concurrent launch's config.
+            match file.persist_noclobber(path) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => fs::metadata(path)?,
+                Err(error) => return Err(error.error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::other("expected a regular config file"))
+    }
 }
 
 /// Display system used for GTK preview windows.
@@ -149,11 +208,15 @@ impl Config {
         Ok((config, warnings))
     }
 
-    /// Load the user config; a missing file means defaults. Problems are
-    /// printed to stderr and never fatal.
+    /// Load the user config, creating it with defaults if missing. Problems
+    /// are printed to stderr and never fatal.
     pub fn load() -> Self {
-        let Some(path) = config_dir().map(|dir| dir.join("config")) else {
-            return Self::default();
+        let path = match ensure_config_file() {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("waypin: {error}");
+                return Self::default();
+            }
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,

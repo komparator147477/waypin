@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::process::ExitCode;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::process::{Command, ExitCode};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -18,6 +20,7 @@ mod worker;
 use worker::{read_clipboard, ClipboardWorker};
 
 fn run_one_shot() -> u8 {
+    let config = Config::load();
     let content = match std::thread::Builder::new()
         .name("waypin-clipboard".into())
         .spawn(read_clipboard)
@@ -37,7 +40,6 @@ fn run_one_shot() -> u8 {
     let Some(content) = content else {
         return 1;
     };
-    let config = Config::load();
     if let Err(error) = preview::init_gtk(&config) {
         eprintln!("waypin: {error}");
         return 1;
@@ -80,13 +82,36 @@ fn run_one_shot() -> u8 {
     }
 }
 
+fn edit_config() -> Result<(), String> {
+    let path = waypin_lib::ensure_config_file()?;
+    let path =
+        std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    for editor in ["xdg-open", "nvim", "vim", "nano"] {
+        match Command::new(editor).arg(&path).status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => return Err(format!("{editor} failed ({status})")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) => {}
+            Err(error) => return Err(format!("could not launch {editor}: {error}")),
+        }
+    }
+    Err(format!(
+        "no editor available (tried xdg-open, nvim, vim, nano). Config file: {}",
+        path.display()
+    ))
+}
+
 fn usage(program: &str) -> String {
     format!(
-        "Usage: {program} [--background | --help]\n\
+        "Usage: {program} [--background | config edit | --help]\n\
          \n\
          Without arguments: show the clipboard in a window.\n\
          --background: stay running and show the clipboard on every press of\n\
          the shortcut (default Ctrl+Shift+Print).\n\
+         config edit: open the settings file in your editor.\n\
          Settings: ~/.config/waypin/config"
     )
 }
@@ -98,13 +123,17 @@ fn main() -> ExitCode {
     let Some(option) = args.next() else {
         return run_one_shot().into();
     };
+    let subcommand = args.next();
     if args.next().is_none() {
-        match option.to_str() {
-            Some("--help" | "-h") => {
+        match (
+            option.to_str(),
+            subcommand.as_deref().and_then(OsStr::to_str),
+        ) {
+            (Some("--help" | "-h"), None) => {
                 println!("{}", usage(&program));
                 return ExitCode::SUCCESS;
             }
-            Some("--background") => {
+            (Some("--background"), None) => {
                 #[cfg(feature = "global-shortcuts")]
                 return daemon::run().into();
                 #[cfg(not(feature = "global-shortcuts"))]
@@ -112,6 +141,15 @@ fn main() -> ExitCode {
                     eprintln!("waypin was built without the global-shortcuts feature.");
                     return 2.into();
                 }
+            }
+            (Some("config"), Some("edit")) => {
+                return match edit_config() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("waypin: {error}");
+                        ExitCode::FAILURE
+                    }
+                };
             }
             _ => {}
         }
