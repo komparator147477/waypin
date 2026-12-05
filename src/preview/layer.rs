@@ -168,10 +168,9 @@ fn connect_drag(
             if let Some(preview) = drag.preview.as_ref() {
                 let position = keep_title_visible(monitor_size(&target), &panel, &title, position);
                 preview.move_to(&target, position);
-            } else {
-                panel.queue_draw();
+                return;
             }
-            return;
+            panel.queue_draw();
         }
         if drag.preview.take().is_some() {
             panel.set_opacity(1.0);
