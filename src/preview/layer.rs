@@ -1,6 +1,6 @@
 //! An overlay surface with a window-sized input region.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::{cairo, gdk, glib, prelude::*, ApplicationWindow, Widget};
@@ -15,15 +15,11 @@ pub(super) fn show(
     title: &str,
     size: (i32, i32),
 ) {
-    window.set_decorated(false);
-    window.init_layer_shell();
-    window.set_namespace("waypin-preview");
-    window.set_layer(Layer::Overlay);
-    window.set_keyboard_mode(KeyboardMode::OnDemand);
-    window.set_exclusive_zone(-1);
-    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-        window.set_anchor(edge, true);
-    }
+    setup_layer(
+        window.upcast_ref(),
+        "waypin-preview",
+        KeyboardMode::OnDemand,
+    );
 
     // GtkLayout keeps the canvas sized to the output when a child crosses its edge.
     let canvas = gtk::Layout::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
@@ -54,14 +50,14 @@ pub(super) fn show(
     panel.pack_start(content, true, true, 0);
     canvas.put(&panel, 0, 0);
     window.add(&canvas);
-    make_canvas_transparent(window);
 
     // A stationary layer lets GTK report consistent pointer coordinates
     // throughout the drag. Only the visible panel receives pointer input.
     let mapped_panel = panel.clone();
-    window.connect_map(move |window| update_input_region(window, &mapped_panel.allocation()));
+    window.connect_map(move |window| update_input_region(window, &mapped_panel));
     let moved = Rc::new(Cell::new(false));
     let queue_reclamp = {
+        let window = window.downgrade();
         let canvas = canvas.downgrade();
         let panel = panel.downgrade();
         let title = label.downgrade();
@@ -71,6 +67,7 @@ pub(super) fn show(
             if pending.replace(true) {
                 return;
             }
+            let window = window.clone();
             let canvas = canvas.clone();
             let panel = panel.clone();
             let title = title.clone();
@@ -79,12 +76,19 @@ pub(super) fn show(
             // The title's coordinates relative to the panel settle after allocation.
             glib::idle_add_local_once(move || {
                 pending.set(false);
-                if let (Some(canvas), Some(panel), Some(title)) =
-                    (canvas.upgrade(), panel.upgrade(), title.upgrade())
-                {
+                if let (Some(window), Some(canvas), Some(panel), Some(title)) = (
+                    window.upgrade(),
+                    canvas.upgrade(),
+                    panel.upgrade(),
+                    title.upgrade(),
+                ) {
                     let rect = panel.allocation();
                     let (x, y) = if moved.get() {
-                        keep_title_visible(&canvas, &panel, &title, rect.x(), rect.y())
+                        // The canvas can still have the old allocation just after a remap.
+                        let size = window
+                            .monitor()
+                            .map_or_else(|| canvas_size(&canvas), |monitor| monitor_size(&monitor));
+                        keep_title_visible(size, &panel, &title, (rect.x(), rect.y()))
                     } else {
                         (
                             (canvas.allocated_width() - rect.width()).max(0) / 2,
@@ -110,94 +114,269 @@ pub(super) fn show(
     label.connect_size_allocate(move |_, _| title_reclamp());
 
     let layer_window = window.downgrade();
-    panel.connect_size_allocate(move |_, rect| {
+    panel.connect_size_allocate(move |panel, _| {
         if let Some(window) = layer_window.upgrade() {
-            update_input_region(&window, rect);
+            update_input_region(&window, panel);
         }
         queue_reclamp();
     });
 
+    connect_drag(window, &canvas, &panel, &header, &label, &close, moved);
+    window.show_all();
+}
+
+fn connect_drag(
+    window: &ApplicationWindow,
+    canvas: &gtk::Layout,
+    panel: &gtk::Box,
+    header: &gtk::Box,
+    title: &gtk::Label,
+    close: &gtk::Button,
+    moved: Rc<Cell<bool>>,
+) {
     let gesture = gtk::GestureDrag::new(window);
     gesture.set_button(gdk::BUTTON_PRIMARY);
     gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let drag_origin = Rc::new(Cell::new(None));
-    let begin_origin = drag_origin.clone();
-    let move_canvas = canvas.downgrade();
-    let move_panel = panel.downgrade();
-    gesture.connect_drag_begin(move |gesture, x, y| {
-        begin_origin.set(None);
-        let (Some(canvas), Some(panel)) = (move_canvas.upgrade(), move_panel.upgrade()) else {
-            return;
-        };
+    let drag = Rc::new(RefCell::new(None));
+    gesture.connect_drag_begin(glib::clone!(@weak window, @weak canvas, @weak panel,
+        @weak header, @weak close, @strong drag => move |gesture, x, y| {
         if contains(&header, &canvas, x, y) && !contains(&close, &canvas, x, y) {
             let rect = panel.allocation();
-            begin_origin.set(Some((rect.x(), rect.y())));
+            let monitor = window.window().and_then(|surface| {
+                surface.display().monitor_at_window(&surface)
+            });
+            drag.replace(Some(Drag {
+                monitor,
+                pointer_start: (x, y),
+                panel_start: (rect.x(), rect.y()),
+                preview: None,
+            }));
             gesture.set_state(gtk::EventSequenceState::Claimed);
         } else {
             gesture.set_state(gtk::EventSequenceState::Denied);
         }
-    });
+    }));
 
-    let move_canvas = canvas.downgrade();
-    let move_panel = panel.downgrade();
-    gesture.connect_drag_update(move |_, dx, dy| {
-        if let (Some(canvas), Some(panel), Some((x, y))) = (
-            move_canvas.upgrade(),
-            move_panel.upgrade(),
-            drag_origin.get(),
-        ) {
+    gesture.connect_drag_update(glib::clone!(@weak window, @weak canvas, @weak panel,
+        @weak title, @strong drag, @strong moved => move |_, dx, dy| {
+        let mut drag = drag.borrow_mut();
+        let Some(drag) = drag.as_mut() else { return };
+        moved.set(true);
+        if let Some((target, position)) = drag.destination(dx, dy) {
+            let position = keep_title_visible(monitor_size(&target), &panel, &title, position);
+            if let Some(preview) = drag.preview.as_ref() {
+                preview.move_to(&target, position);
+                return;
+            }
+            if let Some(preview) = DragPreview::new(&window, &panel, &target, position) {
+                drag.preview = Some(preview);
+                panel.set_opacity(0.0);
+                update_input_region(&window, &panel);
+                return;
+            }
+        }
+        if drag.preview.take().is_some() {
+            panel.set_opacity(1.0);
+            update_input_region(&window, &panel);
+        }
+        let (x, y) =
+            keep_title_visible(canvas_size(&canvas), &panel, &title, drag.position(dx, dy));
+        canvas.move_(&panel, x, y);
+    }));
+
+    gesture.connect_cancel(
+        glib::clone!(@weak window, @weak panel, @strong drag => move |_, _| {
+            if drag.take().is_some_and(|drag| drag.preview.is_some()) {
+                panel.set_opacity(1.0);
+                update_input_region(&window, &panel);
+            }
+        }),
+    );
+    gesture.connect_drag_end(glib::clone!(@weak window, @weak canvas, @weak panel,
+        @weak title, @strong drag => move |_, dx, dy| {
+        let Some(drag) = drag.take() else { return };
+        // Changing the monitor remaps the layer surface and would break the
+        // compositor's implicit grab if we did it while the button was down.
+        if let Some((target, position)) = drag.destination(dx, dy) {
             moved.set(true);
-            let (x, y) = keep_title_visible(
-                &canvas,
-                &panel,
-                &label,
-                x.saturating_add(dx.round() as i32),
-                y.saturating_add(dy.round() as i32),
-            );
+            let (x, y) = keep_title_visible(monitor_size(&target), &panel, &title, position);
+            canvas.move_(&panel, x, y);
+            window.set_monitor(&target);
+        } else if dx != 0.0 || dy != 0.0 || drag.preview.is_some() {
+            moved.set(true);
+            let (x, y) =
+                keep_title_visible(canvas_size(&canvas), &panel, &title, drag.position(dx, dy));
             canvas.move_(&panel, x, y);
         }
-    });
+        if drag.preview.is_some() {
+            panel.set_opacity(1.0);
+            update_input_region(&window, &panel);
+        }
+    }));
     // GTK3 event controllers have to be retained by their caller.
-    window.connect_destroy(move |_| gesture.reset());
-    window.show_all();
+    window.connect_destroy(move |_| {
+        drag.take();
+        gesture.reset();
+    });
 }
 
-fn update_input_region(window: &ApplicationWindow, rect: &gtk::Allocation) {
+struct Drag {
+    monitor: Option<gdk::Monitor>,
+    pointer_start: (f64, f64),
+    panel_start: (i32, i32),
+    preview: Option<DragPreview>,
+}
+
+impl Drag {
+    fn position(&self, dx: f64, dy: f64) -> (i32, i32) {
+        (
+            self.panel_start.0.saturating_add(dx.round() as i32),
+            self.panel_start.1.saturating_add(dy.round() as i32),
+        )
+    }
+
+    fn destination(&self, dx: f64, dy: f64) -> Option<(gdk::Monitor, (i32, i32))> {
+        let source = self.monitor.as_ref()?;
+        let origin = source.geometry();
+        let pointer = (
+            origin.x() + (self.pointer_start.0 + dx).floor() as i32,
+            origin.y() + (self.pointer_start.1 + dy).floor() as i32,
+        );
+        if point_in_rect(pointer, &origin) {
+            return None;
+        }
+        let target = source.display()?.monitor_at_point(pointer.0, pointer.1)?;
+        let rect = target.geometry();
+        let (x, y) = self.position(dx, dy);
+        // GDK also returns a nearby monitor when the point is in a gap.
+        point_in_rect(pointer, &rect).then_some((
+            target,
+            (x + origin.x() - rect.x(), y + origin.y() - rect.y()),
+        ))
+    }
+}
+
+fn point_in_rect((x, y): (i32, i32), rect: &gdk::Rectangle) -> bool {
+    (rect.x()..rect.x() + rect.width()).contains(&x)
+        && (rect.y()..rect.y() + rect.height()).contains(&y)
+}
+
+// Draw a non-interactive copy on the destination until the real window can
+// move there. The recording can be replayed at the destination's output scale.
+struct DragPreview {
+    window: gtk::Window,
+    area: gtk::DrawingArea,
+    position: Rc<Cell<(i32, i32)>>,
+}
+
+impl DragPreview {
+    fn new(
+        source: &ApplicationWindow,
+        panel: &gtk::Box,
+        target: &gdk::Monitor,
+        position: (i32, i32),
+    ) -> Option<Self> {
+        let bounds = cairo::Rectangle::new(
+            0.0,
+            0.0,
+            f64::from(panel.allocated_width()),
+            f64::from(panel.allocated_height()),
+        );
+        let recording =
+            cairo::RecordingSurface::create(cairo::Content::ColorAlpha, Some(bounds)).ok()?;
+        panel.draw(&cairo::Context::new(&recording).ok()?);
+
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let screen = GtkWindowExt::screen(source)?;
+        window.set_screen(&screen);
+        window.set_visual(screen.rgba_visual().as_ref());
+        setup_layer(&window, "waypin-preview-drag", KeyboardMode::None);
+        window.set_monitor(target);
+        window.connect_map(|window| {
+            if let Some(surface) = window.window() {
+                surface.input_shape_combine_region(&cairo::Region::create(), 0, 0);
+            }
+        });
+        let area = gtk::DrawingArea::new();
+        window.add(&area);
+        let position = Rc::new(Cell::new(position));
+        area.connect_draw(glib::clone!(@strong position => move |_, cr| {
+            let (x, y) = position.get();
+            if cr.set_source_surface(&recording, f64::from(x), f64::from(y)).is_ok() {
+                let _ = cr.paint();
+            }
+            glib::Propagation::Proceed
+        }));
+        window.show_all();
+        Some(Self {
+            window,
+            area,
+            position,
+        })
+    }
+
+    fn move_to(&self, monitor: &gdk::Monitor, position: (i32, i32)) {
+        self.position.set(position);
+        if self.window.monitor().as_ref() != Some(monitor) {
+            self.window.set_monitor(monitor);
+        }
+        self.area.queue_draw();
+    }
+}
+
+impl Drop for DragPreview {
+    fn drop(&mut self) {
+        self.window.close();
+    }
+}
+
+fn update_input_region(window: &ApplicationWindow, panel: &gtk::Box) {
     if let Some(surface) = window.window() {
-        let left = rect.x().max(0);
-        let top = rect.y().max(0);
-        let right = (rect.x() + rect.width()).min(window.allocated_width());
-        let bottom = (rect.y() + rect.height()).min(window.allocated_height());
+        if panel.opacity() == 0.0 {
+            surface.input_shape_combine_region(&cairo::Region::create(), 0, 0);
+            return;
+        }
+        // Wayland clips this region to the surface. Keep the whole panel in it
+        // so an output resize also exposes the input region of any revealed controls.
+        let rect = panel.allocation();
         let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
-            left,
-            top,
-            (right - left).max(0),
-            (bottom - top).max(0),
+            rect.x(),
+            rect.y(),
+            rect.width(),
+            rect.height(),
         ));
         surface.input_shape_combine_region(&region, 0, 0);
     }
 }
 
+fn canvas_size(canvas: &gtk::Layout) -> (i32, i32) {
+    (canvas.allocated_width(), canvas.allocated_height())
+}
+
+fn monitor_size(monitor: &gdk::Monitor) -> (i32, i32) {
+    let rect = monitor.geometry();
+    (rect.width(), rect.height())
+}
+
 fn keep_title_visible(
-    canvas: &gtk::Layout,
+    (width, height): (i32, i32),
     panel: &gtk::Box,
     title: &gtk::Label,
-    x: i32,
-    y: i32,
+    (x, y): (i32, i32),
 ) -> (i32, i32) {
     // The title label excludes the close button and can always start a new drag.
     let (left, top) = title.translate_coordinates(panel, 0, 0).unwrap_or_default();
     (
         clamp_axis(
             x,
-            canvas.allocated_width(),
+            width,
             left,
             title.allocated_width(),
             MIN_VISIBLE_TITLE_WIDTH,
         ),
         clamp_axis(
             y,
-            canvas.allocated_height(),
+            height,
             top,
             title.allocated_height(),
             MIN_VISIBLE_TITLE_HEIGHT,
@@ -219,7 +398,17 @@ fn contains(widget: &impl IsA<Widget>, canvas: &gtk::Layout, x: f64, y: f64) -> 
         })
 }
 
-fn make_canvas_transparent(window: &ApplicationWindow) {
+fn setup_layer(window: &gtk::Window, namespace: &str, keyboard_mode: KeyboardMode) {
+    window.set_decorated(false);
+    window.init_layer_shell();
+    window.set_namespace(namespace);
+    window.set_layer(Layer::Overlay);
+    window.set_keyboard_mode(keyboard_mode);
+    window.set_exclusive_zone(-1);
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        window.set_anchor(edge, true);
+    }
+
     let provider = gtk::CssProvider::new();
     window.style_context().add_class("waypin-layer");
     load_style(
