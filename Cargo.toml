@@ -20,13 +20,14 @@ path = "src/lib.rs"
 gtk = "0.18.2"
 gtk-layer-shell = { version = "0.8.2", features = ["v0_6"], optional = true }
 rustix = { version = "1.1", features = ["fs", "process"], optional = true }
+tempfile = "3.20"
 wayland-client = { version = "0.31", optional = true }
 wayland-backend = { version = "0.3", optional = true }
 wayland-scanner = { version = "0.31", optional = true }
 x11rb = { version = "0.13", features = ["xkb"], optional = true }
 
 [dev-dependencies]
-tempfile = "3.20"
+rustix = { version = "1.1", features = ["pty"] }
 x11rb = { version = "0.13", features = ["xtest"] }
 
 [features]

@@ -88,7 +88,12 @@ your session; it listens for Ctrl+Shift+Print. In an X11 session waypin needs
 
 ## Settings
 
-`~/.config/waypin/config`:
+On first launch, Waypin creates `~/.config/waypin/config` listing the defaults
+below as comments; remove the leading `#` from a line to change that setting.
+Run `waypin config edit` to open it. From a terminal, it uses `$VISUAL` or
+`$EDITOR`, like git; otherwise, or if neither is set, it opens your desktop's
+default editor through `xdg-open`. If that does not work in a terminal, Waypin
+tries `nvim`, `vim`, then `nano`.
 
 ```ini
 [preview]

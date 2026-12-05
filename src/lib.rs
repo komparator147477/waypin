@@ -5,7 +5,7 @@ mod config;
 pub mod image;
 
 pub use clipboard::ClipboardBackend;
-pub use config::{config_dir, use_xwayland_for_on_top, Config, DisplayBackend};
+pub use config::{config_dir, ensure_config_file, use_xwayland_for_on_top, Config, DisplayBackend};
 
 /// Desktop-entry / portal app id. The `.desktop` file must carry this name:
 /// xdg-desktop-portal refuses GlobalShortcuts to an app it can't find one for.

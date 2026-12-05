@@ -1,16 +1,102 @@
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use gtk::glib;
 
 use crate::DEFAULT_TRIGGER;
 
-/// `$XDG_CONFIG_HOME/waypin`, falling back to `~/.config/waypin`.
+/// `$XDG_CONFIG_HOME/waypin`, falling back to `~/.config/waypin`. Relative
+/// values are ignored, as the XDG Base Directory spec requires.
 pub fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".config")))
         .map(|config| config.join("waypin"))
+}
+
+/// Return the path to the user config, creating it with the defaults if missing.
+pub fn ensure_config_file() -> Result<PathBuf, String> {
+    let dir = config_dir().ok_or(
+        "could not find the config directory (set XDG_CONFIG_HOME or HOME to an absolute path)",
+    )?;
+    let path = dir.join("config");
+    create_default_config(&dir, &path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
+}
+
+fn create_default_config(dir: &Path, path: &Path) -> io::Result<()> {
+    match fs::metadata(path) {
+        Ok(metadata) => return check_config_file(&metadata),
+        // A dangling symlink, e.g. a dotfiles link whose target is not there
+        // yet. Leave it alone: editing through it creates the target, even
+        // when the directory holding the link is read-only.
+        Err(error) if error.kind() == ErrorKind::NotFound && is_symlink(path) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::create_dir_all(dir)?;
+    // 0644 minus the umask: readable like other config files, but never
+    // writable by the group or others, whatever the umask.
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o644))
+        .tempfile_in(dir)?;
+    file.write_all(default_config_text().as_bytes())?;
+
+    // Publish the whole file without replacing a concurrent launch's config.
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => match fs::metadata(path) {
+            Ok(metadata) => check_config_file(&metadata),
+            // A concurrent launch's dangling symlink.
+            Err(error) if error.kind() == ErrorKind::NotFound && is_symlink(path) => Ok(()),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error.error),
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+fn check_config_file(metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::other("expected a regular config file"))
+    }
+}
+
+/// The generated config. Every setting is commented out, so a user who never
+/// changes one keeps following the built-in default when a release changes it.
+fn default_config_text() -> String {
+    let config = Config::default();
+    format!(
+        "# Waypin settings. Remove the leading # from a line to change it.\n\n\
+         [preview]\n\
+         # Request that previews stay above other windows.\n\
+         #always-on-top={}\n\
+         # Preview backend: auto, x11, wayland, or top-wayland.\n\
+         #backend={}\n\
+         # Show the Copy to Clipboard button.\n\
+         #copy-button={}\n\n\
+         [shortcut]\n\
+         # Set to false to disable the global shortcut.\n\
+         #enabled={}\n\
+         # On KDE and GNOME, change the trigger in the system shortcut settings.\n\
+         #trigger={}\n",
+        config.always_on_top,
+        config.backend.as_str(),
+        config.copy_button,
+        config.shortcut_enabled,
+        config.shortcut_trigger,
+    )
 }
 
 /// Display system used for GTK preview windows.
@@ -149,12 +235,30 @@ impl Config {
         Ok((config, warnings))
     }
 
-    /// Load the user config; a missing file means defaults. Problems are
-    /// printed to stderr and never fatal.
+    /// Load the user config, creating it with defaults if missing. Problems
+    /// are printed to stderr and never fatal. A config that is missing and
+    /// cannot be created (read-only directory, dangling symlink) silently
+    /// means the defaults, as it did before the file was generated.
     pub fn load() -> Self {
-        let Some(path) = config_dir().map(|dir| dir.join("config")) else {
+        let Some(dir) = config_dir() else {
             return Self::default();
         };
+        let path = dir.join("config");
+        let _ = create_default_config(&dir, &path);
+        // Never open anything but a regular file: reading a FIFO would block.
+        match fs::metadata(&path) {
+            Ok(metadata) => {
+                if let Err(error) = check_config_file(&metadata) {
+                    eprintln!("waypin: {}: {error}", path.display());
+                    return Self::default();
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("waypin: {}: {e}", path.display());
+                return Self::default();
+            }
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
