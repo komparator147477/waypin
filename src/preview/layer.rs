@@ -60,42 +60,61 @@ pub(super) fn show(
     // throughout the drag. Only the visible panel receives pointer input.
     let mapped_panel = panel.clone();
     window.connect_map(move |window| update_input_region(window, &mapped_panel.allocation()));
+    let moved = Rc::new(Cell::new(false));
+    let queue_reclamp = {
+        let canvas = canvas.downgrade();
+        let panel = panel.downgrade();
+        let title = label.downgrade();
+        let moved = moved.clone();
+        let pending = Rc::new(Cell::new(false));
+        move || {
+            if pending.replace(true) {
+                return;
+            }
+            let canvas = canvas.clone();
+            let panel = panel.clone();
+            let title = title.clone();
+            let moved = moved.clone();
+            let pending = pending.clone();
+            // The title's coordinates relative to the panel settle after allocation.
+            glib::idle_add_local_once(move || {
+                pending.set(false);
+                if let (Some(canvas), Some(panel), Some(title)) =
+                    (canvas.upgrade(), panel.upgrade(), title.upgrade())
+                {
+                    let rect = panel.allocation();
+                    let (x, y) = if moved.get() {
+                        keep_title_visible(&canvas, &panel, &title, rect.x(), rect.y())
+                    } else {
+                        (
+                            (canvas.allocated_width() - rect.width()).max(0) / 2,
+                            (canvas.allocated_height() - rect.height()).max(0) / 2,
+                        )
+                    };
+                    if (x, y) != (rect.x(), rect.y()) {
+                        canvas.move_(&panel, x, y);
+                    }
+                }
+            });
+        }
+    };
+    let canvas_reclamp = queue_reclamp.clone();
+    let previous_size = Cell::new((0, 0));
+    canvas.connect_size_allocate(move |_, rect| {
+        let size = (rect.width(), rect.height());
+        if previous_size.replace(size) != size {
+            canvas_reclamp();
+        }
+    });
+    let title_reclamp = queue_reclamp.clone();
+    label.connect_size_allocate(move |_, _| title_reclamp());
+
     let layer_window = window.downgrade();
     panel.connect_size_allocate(move |_, rect| {
         if let Some(window) = layer_window.upgrade() {
             update_input_region(&window, rect);
         }
-    });
-
-    let moved = Rc::new(Cell::new(false));
-    let centered = moved.clone();
-    let first_panel = panel.downgrade();
-    let first_title = label.downgrade();
-    let previous_size = Cell::new((0, 0));
-    canvas.connect_size_allocate(move |canvas, rect| {
-        if previous_size.replace((rect.width(), rect.height())) == (rect.width(), rect.height()) {
-            return;
-        }
-        let canvas = canvas.downgrade();
-        let panel = first_panel.clone();
-        let title = first_title.clone();
-        let moved = centered.clone();
-        glib::idle_add_local_once(move || {
-            if let (Some(canvas), Some(panel), Some(title)) =
-                (canvas.upgrade(), panel.upgrade(), title.upgrade())
-            {
-                let rect = panel.allocation();
-                let (x, y) = if moved.get() {
-                    keep_title_visible(&canvas, &panel, &title, rect.x(), rect.y())
-                } else {
-                    (
-                        (canvas.allocated_width() - rect.width()).max(0) / 2,
-                        (canvas.allocated_height() - rect.height()).max(0) / 2,
-                    )
-                };
-                canvas.move_(&panel, x, y);
-            }
-        });
+        queue_reclamp();
     });
 
     let gesture = gtk::GestureDrag::new(window);
