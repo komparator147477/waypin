@@ -150,17 +150,17 @@ fn config_edit_falls_back_when_xdg_open_fails() {
 }
 
 #[test]
-fn config_edit_prefers_visual_and_editor_to_the_built_in_list() {
+fn config_edit_in_a_terminal_prefers_visual_and_editor_like_git() {
     let tools = mock_program(
         "hx",
         "#!/bin/sh\n[ \"$1\" = --flag ] && [ -f \"$2\" ] || exit 1\nprintf 'hx\\n'\n",
     );
-    let nvim = mock_editor("nvim", 0);
+    let xdg_open = mock_editor("xdg-open", 0);
     let temp_dir = tempfile::tempdir().unwrap();
     let config_home = temp_dir.path().join("config-home");
 
     for variable in ["VISUAL", "EDITOR"] {
-        let (mut command, _pty) = config_edit(&[&tools, &nvim], &config_home, true);
+        let (mut command, _pty) = config_edit(&[&tools, &xdg_open], &config_home, true);
         let output = command
             .env(variable, "hx --flag")
             .output()
@@ -169,14 +169,39 @@ fn config_edit_prefers_visual_and_editor_to_the_built_in_list() {
         assert_eq!(output.stdout, b"hx\n");
     }
 
+    // $VISUAL wins over $EDITOR.
+    let (mut command, _pty) = config_edit(&[&tools, &xdg_open], &config_home, true);
+    let output = command
+        .env("VISUAL", "hx --flag")
+        .env("EDITOR", "xdg-open")
+        .output()
+        .expect("run waypin config edit");
+    assert_eq!(output.stdout, b"hx\n", "{output:?}");
+
     // An editor that is not installed is skipped.
-    let (mut command, _pty) = config_edit(&[&nvim], &config_home, true);
+    let (mut command, _pty) = config_edit(&[&xdg_open], &config_home, true);
     let output = command
         .env("EDITOR", "not-installed-editor")
         .output()
         .expect("run waypin config edit");
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("nvim\n"));
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("xdg-open\n"));
+}
+
+#[test]
+fn config_edit_without_a_terminal_ignores_editor_and_uses_xdg_open() {
+    let xdg_open = mock_editor("xdg-open", 0);
+    let nano = mock_editor("nano", 0);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_home = temp_dir.path().join("config-home");
+
+    let (mut command, _pty) = config_edit(&[&xdg_open, &nano], &config_home, false);
+    let output = command
+        .env("EDITOR", "nano")
+        .output()
+        .expect("run waypin config edit");
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("xdg-open\n"));
 }
 
 #[test]

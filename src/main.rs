@@ -87,6 +87,20 @@ fn edit_config() -> Result<(), String> {
     let path =
         std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
 
+    // Like git: in a terminal the user's $VISUAL or $EDITOR comes first.
+    // Without one (a keybinding, a launcher) only xdg-open can show an editor:
+    // a terminal editor would hang or quit at once.
+    let terminal = std::io::stdin().is_terminal();
+    if terminal {
+        for variable in ["VISUAL", "EDITOR"] {
+            if let Some(editor) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+                if run_env_editor(variable, &editor, &path)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // xdg-open exits non-zero when it finds no handler (SSH, a TTY, a bare
     // window manager): fall back to a terminal editor then.
     match Command::new("xdg-open").arg(&path).status() {
@@ -96,40 +110,12 @@ fn edit_config() -> Result<(), String> {
         Err(error) => return Err(format!("could not launch xdg-open: {error}")),
     }
 
-    // Terminal editors need a terminal: launched from a keybinding they would
-    // hang or quit at once.
-    if !std::io::stdin().is_terminal() {
+    if !terminal {
         return Err(format!(
             "no editor available: xdg-open could not open the config, and terminal \
              editors need a terminal. Config file: {}",
             path.display()
         ));
-    }
-    for variable in ["VISUAL", "EDITOR"] {
-        let Some(editor) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
-            continue;
-        };
-        // Run through the shell, like git does, so the value may carry arguments.
-        let mut script = editor.clone();
-        script.push(" \"$@\"");
-        let status = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
-            .arg("sh")
-            .arg(&path)
-            .status()
-            .map_err(|error| format!("could not launch /bin/sh: {error}"))?;
-        match status.code() {
-            Some(0) => return Ok(()),
-            // 126/127: the shell could not find or run the editor.
-            Some(126 | 127) => {}
-            _ => {
-                return Err(format!(
-                    "${variable} ({}) failed ({status})",
-                    editor.to_string_lossy()
-                ))
-            }
-        }
     }
     for editor in ["nvim", "vim", "nano"] {
         match Command::new(editor).arg(&path).status() {
@@ -140,10 +126,37 @@ fn edit_config() -> Result<(), String> {
         }
     }
     Err(format!(
-        "no editor available (tried xdg-open, $VISUAL, $EDITOR, nvim, vim, nano). \
+        "no editor available (tried $VISUAL, $EDITOR, xdg-open, nvim, vim, nano). \
          Config file: {}",
         path.display()
     ))
+}
+
+/// Run `$VISUAL` or `$EDITOR` through the shell, like git does, so the value
+/// may carry arguments. Returns false if the shell could not find the editor.
+fn run_env_editor(
+    variable: &str,
+    editor: &std::ffi::OsStr,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    let mut script = editor.to_owned();
+    script.push(" \"$@\"");
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .arg("sh")
+        .arg(path)
+        .status()
+        .map_err(|error| format!("could not launch /bin/sh: {error}"))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        // 126/127: the shell could not find or run the editor.
+        Some(126 | 127) => Ok(false),
+        _ => Err(format!(
+            "${variable} ({}) failed ({status})",
+            editor.to_string_lossy()
+        )),
+    }
 }
 
 fn is_missing(error: &std::io::Error) -> bool {
